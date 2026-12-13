@@ -521,6 +521,54 @@ class SenderBatchTests(unittest.TestCase):
             self.assertEqual(result.attempts, 2)
             self.assertEqual(len(sender.send_calls), 2)
 
+    def test_sender_force_and_override_unresolved_safety(self) -> None:
+        from datetime import datetime, timezone
+
+        config: dict[str, object] = {
+            "tiktok": {"recipient_retries": 0},
+            "recipients": [{"name": "Alice", "username": "alice"}],
+        }
+        with TemporaryDirectory() as temporary_directory:
+            data_dir = Path(temporary_directory)
+            history_store = RunHistoryStore(data_dir)
+            history_store.append(
+                RunSummary(
+                    started_at=datetime(2026, 10, 11, 8, 0, 0, tzinfo=timezone.utc),
+                    finished_at=datetime(2026, 10, 11, 8, 1, 0, tzinfo=timezone.utc),
+                    results=[
+                        RecipientResult(
+                            recipient_name="Alice",
+                            username="alice",
+                            status=RecipientStatus.UNCONFIRMED,
+                            delivery_status=DeliveryStatus.ACKNOWLEDGED_UNCONFIRMED,
+                            attempts=1,
+                        )
+                    ],
+                )
+            )
+
+            # 1. Normal run (force=False, override_unresolved=False): skips
+            sender1 = ControlledSender(config, {"alice": [None]}, data_dir)
+            summary1 = asyncio.run(sender1.send_recipients(context=object(), force=False, override_unresolved=False))
+            self.assertEqual(summary1.skipped_count, 1)
+            self.assertEqual(len(sender1.send_calls), 0)
+            self.assertIn("unresolved", summary1.results[0].error_message or "")
+
+            # 2. Ordinary force (force=True, override_unresolved=False): STILL skips!
+            sender2 = ControlledSender(config, {"alice": [None]}, data_dir)
+            summary2 = asyncio.run(sender2.send_recipients(context=object(), force=True, override_unresolved=False))
+            self.assertEqual(summary2.skipped_count, 1)
+            self.assertEqual(len(sender2.send_calls), 0)
+            self.assertIn("ordinary force does not bypass unresolved hold", summary2.results[0].error_message or "")
+
+            # 3. Explicit manual override (force=True, override_unresolved=True): proceeds to send
+            sender3 = ControlledSender(config, {"alice": [None]}, data_dir)
+            summary3 = asyncio.run(sender3.send_recipients(context=object(), force=True, override_unresolved=True))
+            self.assertEqual(summary3.success_count, 1)
+            self.assertEqual(len(sender3.send_calls), 1)
+            self.assertTrue(summary3.results[0].unresolved_override)
+            self.assertEqual(summary3.unresolved_override_count, 1)
+
 
 class MockKeyboard:
     def __init__(self) -> None:
@@ -617,7 +665,8 @@ class MockShareElement:
         return self.visible
 
     async def wait_for(self, state: str = "visible", timeout: int | None = None) -> None:
-        pass
+        if state == "visible" and (not self.visible or self.count_val == 0):
+            raise TimeoutError("Element not visible")
 
     async def click(self, timeout: int | None = None) -> None:
         self.clicked = True

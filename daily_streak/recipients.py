@@ -98,6 +98,398 @@ def resolve_profile_by_user_id(
         return prof
     return None
 
+
+def scan_native_direct_message_recipients(
+    config: Mapping[str, Any] | None = None,
+    *,
+    cookies_path: str | Path | None = None,
+    cursor: int = 0,
+    limit: int = 50,
+    max_pages: int = 250,
+    existing_recipients: Sequence[Mapping[str, Any]] | None = None,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
+    return_metadata: bool = False,
+) -> list[dict[str, Any]] | dict[str, Any]:
+    """Discover DM recipients natively via the Rust engine without browser automation.
+
+    Retrieves conversations directly from TikTok's IM API (`get_by_user_combo`)
+    and resolves participant UIDs to usernames/avatars with bounded multi-page pagination.
+    Supports resumable continuation via `cursor` and preserves existing recipient state.
+    Reports detailed progress events through optional on_progress callback.
+    """
+    from daily_streak.rust_adapter import RustEngineClient
+    from pathlib import Path
+
+    cfg = dict(config or {})
+    target_cookie = cookies_path if cookies_path is not None else cfg.get("cookie_file", "cookies.json")
+    resolved_cookie: Path | None = None
+
+    if target_cookie:
+        p = Path(str(target_cookie)).expanduser()
+        if p.is_absolute():
+            resolved_cookie = p.resolve()
+        else:
+            cfg_path_val = cfg.get("_config_path") or cfg.get("config_path")
+            if cfg_path_val:
+                resolved_cookie = (Path(cfg_path_val).parent / p).resolve()
+            else:
+                resolved_cookie = p.resolve()
+
+    with RustEngineClient() as client:
+        all_convs: list[dict[str, Any]] = []
+        seen_cids: set[str] = set()
+        seen_uids: set[str] = set()
+        seen_cursors: set[int] = set()
+        cur_cursor = int(cursor or 0)
+        last_successful_cursor = cur_cursor
+        scan_status = "IDLE"
+        pages_scanned = 0
+        used_paged_scan = False
+        has_more = False
+
+        if existing_recipients:
+            for r in existing_recipients:
+                cid = str(r.get("conversation_id") or "").strip()
+                uid = str(r.get("uid") or r.get("recipient_uid") or "").strip()
+                if cid:
+                    seen_cids.add(cid)
+                if uid:
+                    seen_uids.add(uid)
+
+        try:
+            for page_idx in range(1, max_pages + 1):
+                pages_scanned = page_idx
+                if cur_cursor in seen_cursors:
+                    scan_status = "CURSOR_CYCLE"
+                    logger.warning("Pagination cycle detected on cursor %s at page %d", cur_cursor, page_idx)
+                    break
+                seen_cursors.add(cur_cursor)
+
+                # Fetch page with retries on transient errors
+                page_data = None
+                for attempt in range(3):
+                    try:
+                        page_data = client.get_conversations_page(
+                            cursor=cur_cursor,
+                            limit=limit,
+                            cookies_path=resolved_cookie,
+                        )
+                        break
+                    except Exception as req_exc:
+                        if attempt < 2:
+                            time.sleep(0.5)
+                        else:
+                            raise req_exc
+
+                if not isinstance(page_data, dict):
+                    raise ValueError("page_data is not a dict")
+
+                convs = page_data.get("conversations")
+                if not isinstance(convs, list):
+                    raise ValueError("convs is not a list")
+
+                if page_idx == 1 and cur_cursor == 0 and not convs:
+                    raise ValueError("Page 1 from cursor 0 has no conversations")
+
+                used_paged_scan = True
+                has_more = bool(page_data.get("has_more", False))
+                next_cursor = int(page_data.get("next_cursor", 0) or 0)
+                tag9_count = int(page_data.get("tag9_count", 0) or 0)
+                tag2_count = int(page_data.get("tag2_count", 0) or 0)
+
+                new_cids_in_page = 0
+                new_uids_in_page = 0
+
+                for c in convs:
+                    cid = str(c.get("conversation_id") or "")
+                    p_uid = str(c.get("participant_uid") or "")
+                    if p_uid and cid.startswith("0:1:"):
+                        is_new_cid = cid not in seen_cids
+                        is_new_uid = p_uid not in seen_uids
+                        if is_new_cid:
+                            seen_cids.add(cid)
+                            all_convs.append(c)
+                            new_cids_in_page += 1
+                        if is_new_uid:
+                            seen_uids.add(p_uid)
+                            new_uids_in_page += 1
+
+                for c in all_convs:
+                    uid_str = str(c.get("participant_uid") or "").strip()
+                    if uid_str:
+                        seen_uids.add(uid_str)
+
+                peer_uids = list(seen_uids)
+                last_successful_cursor = next_cursor if next_cursor > 0 else cur_cursor
+
+                if on_progress:
+                    on_progress({
+                        "stage": "fetching_pages",
+                        "status": "SCANNING",
+                        "page": page_idx,
+                        "request_cursor": cur_cursor,
+                        "has_more": has_more,
+                        "next_cursor": next_cursor,
+                        "raw_conv_count": len(convs),
+                        "tag9_convs": tag9_count,
+                        "tag2_convs": tag2_count,
+                        "unique_cids": len(seen_cids),
+                        "unique_uids": len(seen_uids),
+                        "newly_discovered": new_uids_in_page,
+                        "duplicates": max(0, len(convs) - new_cids_in_page),
+                        "conversations_count": len(all_convs),
+                        "unique_participants": len(seen_uids),
+                        "last_cursor": last_successful_cursor,
+                    })
+
+                if not has_more:
+                    scan_status = "COMPLETE"
+                    break
+
+                if next_cursor == 0 or next_cursor == cur_cursor:
+                    scan_status = "CURSOR_CYCLE"
+                    break
+
+                if next_cursor in seen_cursors:
+                    scan_status = "CURSOR_CYCLE"
+                    break
+
+                if page_idx == max_pages:
+                    scan_status = "INCOMPLETE"
+                    break
+
+                cur_cursor = next_cursor
+
+            if not all_convs and not used_paged_scan and cur_cursor == 0:
+                raise RuntimeError("Empty response from paged scan")
+
+            if scan_status == "IDLE":
+                scan_status = "COMPLETE" if not has_more else "INCOMPLETE"
+
+            # Hydrate profiles in chunks of 50
+            peer_uids = list(seen_uids)
+            profile_map: dict[str, dict[str, Any]] = {}
+            chunk_size = 50
+            for i in range(0, len(peer_uids), chunk_size):
+                chunk = peer_uids[i:i + chunk_size]
+                try:
+                    profiles = client.resolve_recipients(chunk, cookies_path=resolved_cookie)
+                    for p in profiles:
+                        uid_key = str(p.get("user_id") or p.get("recipient_uid") or p.get("uid") or "").strip()
+                        if uid_key:
+                            profile_map[uid_key] = p
+                except Exception as exc:
+                    logger.warning("Failed to resolve profile chunk %s: %s", chunk, exc)
+
+                if on_progress:
+                    on_progress({
+                        "stage": "resolving_profiles",
+                        "status": "SCANNING",
+                        "conversations_count": len(all_convs),
+                        "unique_participants": len(peer_uids),
+                        "profiles_resolved": len(profile_map),
+                        "total_profiles": len(peer_uids),
+                    })
+
+            discovered: list[dict[str, Any]] = []
+            for conv in all_convs:
+                uid = str(conv.get("participant_uid") or "").strip()
+                prof = profile_map.get(uid)
+                if prof:
+                    uname = str(prof.get("unique_id") or prof.get("username") or uid).strip()
+                    dname = str(prof.get("nick_name") or prof.get("display_name") or prof.get("name") or uname).strip()
+                    avatar = prof.get("avatar_url")
+                    resolved_flag = True
+                else:
+                    uname = uid
+                    dname = uid
+                    avatar = None
+                    resolved_flag = False
+
+                if not dname:
+                    dname = uname or uid
+                if not uname:
+                    uname = uid
+
+                discovered.append({
+                    "name": dname,
+                    "display_name": dname,
+                    "username": uname,
+                    "uid": uid,
+                    "recipient_uid": uid,
+                    "conversation_id": conv.get("conversation_id"),
+                    "avatar_url": avatar,
+                    "has_unread": int(conv.get("unread_count", 0) or 0) > 0,
+                    "last_message_timestamp": conv.get("last_message_timestamp"),
+                    "profile_resolved": resolved_flag,
+                })
+
+            if on_progress:
+                on_progress({
+                    "stage": "complete",
+                    "status": scan_status,
+                    "conversations_count": len(all_convs),
+                    "unique_participants": len(peer_uids),
+                    "profiles_resolved": len(profile_map),
+                    "total_recipients": len(discovered),
+                    "pages_scanned": pages_scanned,
+                    "last_cursor": last_successful_cursor,
+                    "has_more": has_more if scan_status != "COMPLETE" else False,
+                })
+
+            if return_metadata:
+                return {
+                    "recipients": discovered,
+                    "status": scan_status,
+                    "last_cursor": last_successful_cursor,
+                    "pages_scanned": pages_scanned,
+                    "conversations_count": len(all_convs),
+                    "unique_participants": len(peer_uids),
+                    "profiles_resolved": len(profile_map),
+                    "has_more": has_more if scan_status != "COMPLETE" else False,
+                }
+            return discovered
+
+        except Exception as exc:
+            scan_status = "INTERRUPTED"
+            logger.warning("Paged recipient scan failed, falling back to bulk scan_conversations: %s", exc)
+            if not all_convs and not used_paged_scan and cur_cursor == 0:
+                raw_recipients = client.scan_conversations(
+                    cursor=cursor,
+                    limit=limit,
+                    cookies_path=resolved_cookie,
+                )
+                discovered = []
+                for r in raw_recipients:
+                    uid = str(r.get("recipient_uid") or r.get("uid") or "").strip()
+                    username = str(r.get("username") or "").strip()
+                    display_name = str(r.get("display_name") or r.get("name") or "").strip()
+                    profile_resolved = bool(r.get("profile_resolved", False))
+                    if not display_name:
+                        display_name = username or uid
+                    if not username:
+                        username = uid
+                    discovered.append({
+                        "name": display_name,
+                        "display_name": display_name,
+                        "username": username,
+                        "uid": uid,
+                        "recipient_uid": uid,
+                        "conversation_id": r.get("conversation_id"),
+                        "avatar_url": r.get("avatar_url"),
+                        "has_unread": bool(r.get("has_unread", False)),
+                        "last_message_timestamp": r.get("last_message_timestamp"),
+                        "profile_resolved": profile_resolved,
+                    })
+
+                if on_progress:
+                    on_progress({
+                        "stage": "complete",
+                        "status": "COMPLETE",
+                        "conversations_count": len(discovered),
+                        "unique_participants": len(discovered),
+                        "profiles_resolved": sum(1 for d in discovered if d.get("profile_resolved")),
+                        "total_recipients": len(discovered),
+                        "pages_scanned": 1,
+                        "last_cursor": 0,
+                        "has_more": False,
+                    })
+
+                if return_metadata:
+                    return {
+                        "recipients": discovered,
+                        "status": "COMPLETE",
+                        "last_cursor": 0,
+                        "pages_scanned": 1,
+                        "conversations_count": len(discovered),
+                        "unique_participants": len(discovered),
+                        "profiles_resolved": sum(1 for d in discovered if d.get("profile_resolved")),
+                        "has_more": False,
+                    }
+                return discovered
+            else:
+                if on_progress:
+                    on_progress({
+                        "stage": "complete",
+                        "status": "INTERRUPTED",
+                        "conversations_count": len(all_convs),
+                        "unique_participants": len(seen_uids),
+                        "profiles_resolved": 0,
+                        "total_recipients": len(all_convs),
+                        "pages_scanned": pages_scanned,
+                        "last_cursor": last_successful_cursor,
+                        "has_more": True,
+                    })
+                if return_metadata:
+                    return {
+                        "recipients": [],
+                        "status": "INTERRUPTED",
+                        "last_cursor": last_successful_cursor,
+                        "pages_scanned": pages_scanned,
+                        "conversations_count": len(all_convs),
+                        "unique_participants": len(seen_uids),
+                        "profiles_resolved": 0,
+                        "has_more": True,
+                    }
+                return []
+
+
+def resolve_native_recipients(
+    candidate_uids: Sequence[str],
+    config: Mapping[str, Any] | None = None,
+    *,
+    cookies_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Resolve recipient UIDs to usernames natively via the Rust engine."""
+    from daily_streak.rust_adapter import RustEngineClient
+    from pathlib import Path
+
+    cfg = dict(config or {})
+    target_cookie = cookies_path if cookies_path is not None else cfg.get("cookie_file", "cookies.json")
+    resolved_cookie: Path | None = None
+
+    if target_cookie:
+        p = Path(str(target_cookie)).expanduser()
+        if p.is_absolute():
+            resolved_cookie = p.resolve()
+        else:
+            cfg_path_val = cfg.get("_config_path") or cfg.get("config_path")
+            if cfg_path_val:
+                resolved_cookie = (Path(cfg_path_val).parent / p).resolve()
+            else:
+                resolved_cookie = p.resolve()
+
+    with RustEngineClient() as client:
+        raw_resolved = client.resolve_recipients(
+            candidate_uids=candidate_uids,
+            cookies_path=resolved_cookie,
+        )
+
+    resolved = []
+    for r in raw_resolved:
+        item = dict(r)
+        uid = str(item.get("user_id") or item.get("recipient_uid") or item.get("uid") or "").strip()
+        uname = str(item.get("unique_id") or item.get("username") or "").strip().lstrip("@")
+        dname = str(item.get("nick_name") or item.get("display_name") or item.get("name") or "").strip()
+        if not dname:
+            dname = uname or uid
+        if not uname and uid:
+            uname = uid
+
+        is_valid_uid = bool(uid and uid.isdigit() and int(uid) > 0)
+        has_valid_profile = bool(is_valid_uid and uname and (item.get("user_id") or item.get("unique_id")))
+
+        item["name"] = dname
+        item["display_name"] = dname
+        item["username"] = uname
+        item["uid"] = uid
+        item["recipient_uid"] = uid
+        if item.get("avatar_url") is not None:
+            item["avatar_url"] = item["avatar_url"]
+        item["profile_resolved"] = bool(item.get("profile_resolved", has_valid_profile))
+        resolved.append(item)
+    return resolved
+
 CONVERSATION_LIST_SELECTOR = "[data-e2e='dm-new-conversation-list']"
 CONVERSATION_ITEM_SELECTOR = "[data-e2e='dm-new-conversation-item']"
 CONVERSATION_NICKNAME_SELECTOR = "[data-e2e='dm-new-conversation-nickname']"
@@ -615,7 +1007,16 @@ class RecipientService:
                     await nickname.inner_text(timeout=self.action_timeout_ms)
                 ).strip()
                 if normalize_name_for_comparison(nickname_text) == normalized_display_name:
-                    await item.click(timeout=self.action_timeout_ms)
+                    try:
+                        await item.click(timeout=self.action_timeout_ms)
+                    except Exception as click_err:
+                        logger.warning("Normal click failed on DM item: %s; attempting escape and DOM click fallback", click_err)
+                        try:
+                            await page.keyboard.press("Escape")
+                            await page.wait_for_timeout(300)
+                        except Exception:
+                            pass
+                        await item.evaluate("(element) => element.click()")
                     await handle_screen_time_popup(
                         page,
                         action_timeout_ms=self.action_timeout_ms,

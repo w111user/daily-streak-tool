@@ -28,13 +28,13 @@ from daily_streak.browser import (
     is_last_usable_page,
     launch_browser_session,
 )
-from daily_streak.history import RunHistoryStore
+from daily_streak.history import HistoryReadError, RunHistoryStore
 from daily_streak.lock import DEFAULT_STALE_LOCK_SECONDS, RunLock
 from daily_streak.models import DeliveryStatus, RecipientResult, RecipientStatus, RunSummary
 from daily_streak.navigation import navigate_to_messages
 from daily_streak.paths import get_data_dir
 from daily_streak.recipients import RecipientService, username_from_href
-from daily_streak.state import DailyState, DailyStateStore, logical_now, normalize_username
+from daily_streak.state import DailyState, DailyStateStore, PauseStore, logical_now, normalize_username
 from daily_streak.tiktok import (
     handle_screen_time_popup,
     handle_sleep_hours_popup,
@@ -304,6 +304,45 @@ class RowSelectionState(str, Enum):
     UNKNOWN = "unknown"
 
 
+class _RecipientHaltBeforeSend(Exception):
+    """Internal signal raised when pause or cancellation triggers before external send submission."""
+
+
+class _RecipientUidRejectedError(DeliveryConfirmedNotSentError):
+    """Raised when expected/live profile UID verification fails prior to any external send."""
+
+
+def _normalize_positive_uid(raw_uid: Any) -> str | None:
+    """Return canonical positive integer UID string or None."""
+    if raw_uid is None or isinstance(raw_uid, bool):
+        return None
+    val = str(raw_uid).strip()
+    if not val or not val.isdigit():
+        return None
+    parsed = int(val)
+    if parsed <= 0:
+        return None
+    return str(parsed)
+
+
+def _extract_strict_positive_uid(recipient: Mapping[str, Any]) -> str | None:
+    """Extract a single consistent positive numeric UID string across uid/recipient_uid/user_id."""
+    seen: set[str] = set()
+    saw_any = False
+    for key in ("uid", "recipient_uid", "user_id"):
+        raw = recipient.get(key)
+        if raw is None or str(raw).strip() == "":
+            continue
+        saw_any = True
+        norm = _normalize_positive_uid(raw)
+        if norm is None:
+            return None
+        seen.add(norm)
+    if not saw_any or len(seen) != 1:
+        return None
+    return next(iter(seen))
+
+
 class TikTokSender:
     """Send one random pool video per recipient with isolated retries."""
 
@@ -320,11 +359,13 @@ class TikTokSender:
         now_provider: Callable[[], datetime] | None = None,
         streak_refresher: Callable[..., Any] | None = None,
         config_path: str | Path | None = None,
+        config_loader: Callable[[str | Path], Mapping[str, Any]] | None = None,
         profile_resolver: Callable[[int], Any] | None = None,
         streak_cache: Any = None,
         keep_page_on_pre_send_failure: bool | None = None,
     ) -> None:
         self.config = config
+        self.config_loader = config_loader
         self.notifier = notifier
         self.video_pool = video_pool
         raw_tiktok_config = config.get("tiktok", {})
@@ -380,6 +421,7 @@ class TikTokSender:
         )
         self.schedule_timezone = str(schedule_config.get("timezone", "Asia/Ho_Chi_Minh"))
         data_dir = get_data_dir(config)
+        self.data_dir = data_dir
         self.state_store = state_store or DailyStateStore(data_dir)
         self.history_store = history_store or RunHistoryStore(data_dir)
         self.run_lock = run_lock or RunLock(
@@ -398,6 +440,10 @@ class TikTokSender:
             self.config_path = Path(str(config["_config_path"]))
         elif "config_path" in config:
             self.config_path = Path(str(config["config_path"]))
+
+        from daily_streak.delivery_engine import ENGINE_CAPABILITIES, EngineMode
+        self.engine_id = EngineMode.PLAYWRIGHT.value
+        self.capabilities = ENGINE_CAPABILITIES[EngineMode.PLAYWRIGHT.value]
 
         self.profile_resolver = profile_resolver
         self.streak_cache = streak_cache
@@ -442,7 +488,12 @@ class TikTokSender:
 
     def _resolve_cookie_file(self) -> Path:
         """Resolve the cookie file path, relative to the config file directory if not absolute."""
-        raw_cookie = self.config.get("cookie_file", "cookies.json")
+        raw_cookie = (
+            self.config.get("cookie_file")
+            or self.tiktok_config.get("cookies_file")
+            or self.tiktok_config.get("cookie_file")
+            or "cookies.json"
+        )
         p = Path(str(raw_cookie)).expanduser()
         if p.is_absolute():
             return p.resolve()
@@ -556,16 +607,19 @@ class TikTokSender:
 
         if target_entry is not None:
             target_entry["name"] = new_name
+            target_entry["display_name"] = new_name
             if new_username:
                 target_entry["username"] = new_username
             target_entry["user_id"] = user_id
+            target_entry["uid"] = str(user_id)
+            target_entry["recipient_uid"] = str(user_id)
 
             # 3. Persist updated configuration if path is known
             if self.config_path is not None:
                 try:
-                    from daily_streak.config import save_config
+                    from daily_streak.recipient_repair import save_config_atomic_with_backup
 
-                    save_config(self.config, self.config_path)
+                    save_config_atomic_with_backup(self.config, self.config_path, create_backup=True)
                     logger.info("Persisted recovered recipient %r to %s", new_name, self.config_path)
                 except Exception as exc:
                     logger.warning("Failed to persist updated config to %s: %s", self.config_path, exc)
@@ -647,13 +701,116 @@ class TikTokSender:
                 f"Opened chat header @{chat_username} does not match expected @{expected_username}"
             )
 
-    async def send_daily_links(self, *, force: bool = False) -> RunSummary:
+    def _reload_fresh_config_under_lock(self) -> dict[str, Any]:
+        """Reload configuration under RunLock so concurrent config/UID mutations are observed."""
+        if self.config_loader is not None and self.config_path is not None:
+            fresh = dict(self.config_loader(self.config_path))
+        elif self.config_path is not None and self.config_path.is_file():
+            from daily_streak.config import load_config
+
+            fresh = dict(load_config(self.config_path))
+        else:
+            fresh = dict(self.config)
+
+        if isinstance(self.config, Mapping):
+            for internal_key in ("account_name", "account", "_config_path", "config_path"):
+                if internal_key in self.config and internal_key not in fresh:
+                    fresh[internal_key] = self.config[internal_key]
+
+        self.config = fresh
+        raw_recipients = fresh.get("recipients", [])
+        self.recipients = raw_recipients if isinstance(raw_recipients, list) else []
+        return fresh
+
+    async def send_daily_links(
+        self,
+        *,
+        force: bool = False,
+        override_unresolved: bool = False,
+        target_recipient: str | None = None,
+        cancellation_token: Any | None = None,
+        expected_recipient_uid: str | int | None = None,
+        retry_mode: bool = False,
+    ) -> RunSummary:
         """Complete session setup, then send every configured recipient once."""
 
         self.run_lock.acquire()
         try:
             summary = self._new_summary()
             daily_state = self._load_daily_state()
+            active_data_dir = getattr(self, "data_dir", None)
+            if not active_data_dir and hasattr(self, "state_store") and hasattr(self.state_store, "data_dir"):
+                active_data_dir = self.state_store.data_dir
+            if not active_data_dir and hasattr(self, "config") and isinstance(self.config, Mapping):
+                try:
+                    active_data_dir = get_data_dir(self.config)
+                except Exception:
+                    pass
+            if active_data_dir:
+                pause_store = PauseStore(active_data_dir)
+                if pause_store.is_paused() and not force:
+                    logger.info("Batch execution paused by operator (daemon-pause.json active).")
+                    summary.setup_error = "Batch execution paused by operator (daemon-pause.json active)."
+                    return self._finish_run(summary)
+
+            bound_expected_uid: str | None = None
+            if retry_mode or expected_recipient_uid is not None:
+                bound_expected_uid = _normalize_positive_uid(expected_recipient_uid)
+                if bound_expected_uid is None:
+                    summary.selected_engine = getattr(self, "engine_id", "playwright")
+                    summary.setup_error = (
+                        "RETRY_REJECTED: ⛔ *Từ chối thử lại:* Thiếu hoặc sai định dạng UID kỳ vọng (`expected_recipient_uid`)."
+                    )
+                    return summary.finish(self._now_utc())
+                if not target_recipient:
+                    summary.selected_engine = getattr(self, "engine_id", "playwright")
+                    summary.setup_error = "RETRY_REJECTED: ❌ Thiếu target_recipient cho lệnh thử lại."
+                    return summary.finish(self._now_utc())
+                try:
+                    fresh_cfg = self._reload_fresh_config_under_lock()
+                except Exception as exc:
+                    summary.selected_engine = getattr(self, "engine_id", "playwright")
+                    summary.setup_error = (
+                        f"RETRY_REJECTED: ⛔ *Từ chối thử lại (Fail-Closed):* Không thể tải lại cấu hình dưới khóa gửi (`{exc}`)."
+                    )
+                    return summary.finish(self._now_utc())
+
+                from daily_streak.telegram.router import validate_retry_target
+
+                eligible, reason, matched_rec, _ = validate_retry_target(
+                    fresh_cfg,
+                    target_recipient,
+                    expected_uid=bound_expected_uid,
+                    owned_run_lock_token=self.run_lock.token,
+                    force=force,
+                    override_unresolved=override_unresolved,
+                    reconciled_daily_state=daily_state,
+                    now_provider=self.now_provider,
+                    data_dir_override=Path(active_data_dir) if active_data_dir else None,
+                )
+                if not eligible or not matched_rec:
+                    logger.warning(
+                        "Post-RunLock retry validation rejected dispatch for @%s: %s",
+                        target_recipient,
+                        reason,
+                    )
+                    summary.selected_engine = getattr(self, "engine_id", "playwright")
+                    summary.setup_error = f"RETRY_REJECTED: {reason}"
+                    return summary.finish(self._now_utc())
+
+                uid_matches = [
+                    r
+                    for r in self.recipients
+                    if isinstance(r, Mapping) and _extract_strict_positive_uid(r) == bound_expected_uid
+                ]
+                if len(uid_matches) != 1:
+                    summary.selected_engine = getattr(self, "engine_id", "playwright")
+                    summary.setup_error = (
+                        f"RETRY_REJECTED: ⛔ *Từ chối thử lại:* UID `{bound_expected_uid}` không duy nhất hoặc không tìm thấy trong cấu hình."
+                    )
+                    return summary.finish(self._now_utc())
+
+                target_recipient = str(matched_rec.get("username") or target_recipient).strip().lstrip("@")
             if not self.recipients:
                 logger.warning("No recipients configured.")
                 return self._finish_run(summary)
@@ -681,7 +838,12 @@ class TikTokSender:
                         summary,
                         daily_state=daily_state,
                         force=force,
+                        override_unresolved=override_unresolved,
                         dm_page=page,
+                        target_recipient=target_recipient,
+                        cancellation_token=cancellation_token,
+                        expected_recipient_uid=bound_expected_uid,
+                        retry_mode=retry_mode,
                     )
                 finally:
                     if self.keep_page_on_pre_send_failure and getattr(self, "_had_pre_send_failure", False):
@@ -718,14 +880,99 @@ class TikTokSender:
         except Exception as exc:
             logger.warning("Post-send automatic streak refresh failed (non-fatal): %s", exc)
 
+    def _check_halt_before_send(
+        self,
+        *,
+        force: bool = False,
+        cancellation_token: Any | None = None,
+    ) -> str | None:
+        """Return 'paused' or 'cancelled' if operator halt is active prior to external submission."""
+        active_data_dir = getattr(self, "data_dir", None)
+        if not active_data_dir and hasattr(self, "state_store") and hasattr(self.state_store, "data_dir"):
+            active_data_dir = self.state_store.data_dir
+        if active_data_dir and not force:
+            if PauseStore(active_data_dir).is_paused():
+                return "paused"
+        if cancellation_token is not None and getattr(cancellation_token, "is_set", lambda: False)():
+            return "cancelled"
+        return None
+
+    async def _verify_live_profile_uid_for_expected(
+        self,
+        recipient: Mapping[str, Any],
+        expected_uid_str: str,
+    ) -> str:
+        """Resolve and verify live profile UID against expected_uid_str before any external send."""
+        from daily_streak.recipient_repair import VerificationStatus, validate_and_classify_profile
+
+        norm_expected = _normalize_positive_uid(expected_uid_str)
+        if norm_expected is None:
+            raise _RecipientUidRejectedError(f"Invalid expected recipient UID: {expected_uid_str!r}")
+        expected_uid_int = int(norm_expected)
+
+        cfg_uid = _extract_strict_positive_uid(recipient)
+        if cfg_uid != norm_expected:
+            raise _RecipientUidRejectedError(
+                f"Configured recipient UID ({cfg_uid or 'missing'}) does not match expected UID {norm_expected}."
+            )
+
+        try:
+            raw_prof = self._resolve_profile(expected_uid_int)
+            prof = await raw_prof if inspect.isawaitable(raw_prof) else raw_prof
+        except Exception as exc:
+            raise _RecipientUidRejectedError(
+                f"Live profile resolution failed for expected UID {norm_expected}: {exc}"
+            ) from exc
+
+        classification = validate_and_classify_profile(recipient, prof, expected_uid=expected_uid_int)
+        if (
+            not classification.is_verified
+            or classification.returned_uid != expected_uid_int
+            or not classification.returned_username
+        ):
+            raise _RecipientUidRejectedError(
+                classification.error_reason
+                or f"Live profile UID verification failed for expected UID {norm_expected} (status={classification.status.value})."
+            )
+
+        verified_username = classification.returned_username.strip().lstrip("@")
+        norm_verified_user = normalize_username(verified_username)
+        for other in self.recipients:
+            if not isinstance(other, Mapping) or other is recipient:
+                continue
+            other_uid = _extract_strict_positive_uid(other)
+            other_user = normalize_username(str(other.get("username") or ""))
+            if other_user and other_user == norm_verified_user and other_uid != norm_expected:
+                raise _RecipientUidRejectedError(
+                    f"Ambiguous username @{verified_username}: collides with another configured recipient (UID {other_uid})."
+                )
+
+        if classification.status == VerificationStatus.VERIFIED_USERNAME_CHANGE or (
+            classification.returned_nickname
+            and str(recipient.get("name") or "").strip() != classification.returned_nickname
+        ):
+            new_display = (
+                classification.returned_nickname
+                or str(recipient.get("name") or "").strip()
+                or verified_username
+            )
+            self._on_recipient_recovered(recipient, new_display, verified_username, expected_uid_int)
+
+        return verified_username
+
     async def send_recipients(
         self,
         context: Any,
         summary: RunSummary | None = None,
         *,
         force: bool = False,
+        override_unresolved: bool = False,
         daily_state: DailyState | None = None,
         dm_page: Any = None,
+        target_recipient: str | None = None,
+        cancellation_token: Any | None = None,
+        expected_recipient_uid: str | int | None = None,
+        retry_mode: bool = False,
     ) -> RunSummary:
         """Send recipients sequentially with resume-safe state and history."""
 
@@ -734,6 +981,67 @@ class TikTokSender:
         self._active_dm_page = dm_page
         created_dm_page_internally = False
 
+        bound_expected_uid: str | None = None
+        recipients_to_process = list(self.recipients)
+        if retry_mode or expected_recipient_uid is not None:
+            bound_expected_uid = _normalize_positive_uid(expected_recipient_uid)
+            if bound_expected_uid is None:
+                summary.selected_engine = getattr(self, "engine_id", "playwright")
+                summary.setup_error = "RETRY_REJECTED: Missing or invalid expected_recipient_uid for retry dispatch."
+                return summary.finish(self._now_utc())
+
+            if target_recipient:
+                norm_target_handle = normalize_username(str(target_recipient))
+                if norm_target_handle:
+                    handle_matches = [
+                        r
+                        for r in recipients_to_process
+                        if isinstance(r, Mapping)
+                        and normalize_username(str(r.get("username") or "")) == norm_target_handle
+                    ]
+                    if len(handle_matches) > 1:
+                        summary.selected_engine = getattr(self, "engine_id", "playwright")
+                        summary.setup_error = (
+                            f"RETRY_REJECTED: Duplicate or ambiguous username '@{norm_target_handle}' in configuration."
+                        )
+                        return summary.finish(self._now_utc())
+                    if len(handle_matches) == 1 and _extract_strict_positive_uid(handle_matches[0]) != bound_expected_uid:
+                        summary.selected_engine = getattr(self, "engine_id", "playwright")
+                        summary.setup_error = (
+                            f"RETRY_REJECTED: Target '@{norm_target_handle}' UID does not match expected UID '{bound_expected_uid}'."
+                        )
+                        return summary.finish(self._now_utc())
+
+            uid_matches = [
+                r
+                for r in recipients_to_process
+                if isinstance(r, Mapping) and _extract_strict_positive_uid(r) == bound_expected_uid
+            ]
+            if len(uid_matches) == 0:
+                logger.warning("Retry recipient UID '%s' not found in configured recipients.", bound_expected_uid)
+                summary.selected_engine = getattr(self, "engine_id", "playwright")
+                summary.setup_error = f"RETRY_REJECTED: Target recipient UID '{bound_expected_uid}' not found in configuration."
+                return summary.finish(self._now_utc())
+            if len(uid_matches) > 1:
+                logger.warning("Duplicate recipient UID '%s' found in configured recipients.", bound_expected_uid)
+                summary.selected_engine = getattr(self, "engine_id", "playwright")
+                summary.setup_error = (
+                    f"RETRY_REJECTED: Duplicate or ambiguous recipient UID '{bound_expected_uid}' in configuration."
+                )
+                return summary.finish(self._now_utc())
+            recipients_to_process = uid_matches
+        elif target_recipient:
+            clean_target = str(target_recipient).lstrip("@").lower().strip()
+            recipients_to_process = [
+                r for r in recipients_to_process
+                if str(r.get("username") or "").lower().strip() == clean_target
+                or str(r.get("name") or "").lower().strip() == clean_target
+            ]
+            if not recipients_to_process:
+                logger.warning("Target recipient '%s' not found in configured recipients.", target_recipient)
+                summary.setup_error = f"Target recipient '{target_recipient}' not found in configuration."
+                return self._finish_run(summary)
+
         if is_context_closed(context):
             message = "Browser context was closed before sending started."
             logger.error(message)
@@ -741,10 +1049,22 @@ class TikTokSender:
             return self._finish_run(summary)
 
         try:
-            for idx, recipient in enumerate(self.recipients):
+            for idx, recipient in enumerate(recipients_to_process):
+                active_data_dir = getattr(self, "data_dir", None)
+                if not active_data_dir and hasattr(self, "state_store") and hasattr(self.state_store, "data_dir"):
+                    active_data_dir = self.state_store.data_dir
+                if active_data_dir:
+                    pause_store = PauseStore(active_data_dir)
+                    if pause_store.is_paused() and not force:
+                        logger.info("Batch execution paused by operator at recipient boundary; halting further deliveries.")
+                        break
+                if cancellation_token is not None and getattr(cancellation_token, "is_set", lambda: False)():
+                    logger.info("Batch execution cancelled by operator at recipient boundary; halting further deliveries.")
+                    break
+
                 if is_context_closed(context):
                     logger.error("Browser context was closed during run; aborting remaining recipients.")
-                    for remaining in self.recipients[idx:]:
+                    for remaining in recipients_to_process[idx:]:
                         rem_name = str(remaining.get("name") or "recipient")
                         rem_user = str(remaining.get("username") or "") or None
                         abort_result = RecipientResult(
@@ -760,8 +1080,41 @@ class TikTokSender:
                         self._report_recipient_result(abort_result, summary)
                     break
 
-                result = self._resume_skip_result(recipient, daily_state, force=force)
+                result = self._resume_skip_result(
+                    recipient,
+                    daily_state,
+                    force=force,
+                    override_unresolved=override_unresolved,
+                )
                 if result is None:
+                    # Check if this recipient is being sent under an explicit manual override
+                    username_val = recipient.get("username")
+                    is_unresolved_override = False
+                    if override_unresolved and username_val and self.history_store:
+                        try:
+                            if hasattr(self.history_store, "get_all_unresolved_recipients"):
+                                unres_map = self.history_store.get_all_unresolved_recipients()
+                            elif hasattr(self.history_store, "get_unresolved_recipients_for_date"):
+                                unres_map = self.history_store.get_unresolved_recipients_for_date(
+                                    daily_state.date, daily_state.timezone
+                                )
+                            else:
+                                unres_map = {}
+                            if hasattr(self, "state_store") and self.state_store and hasattr(self.state_store, "data_dir"):
+                                try:
+                                    from daily_streak.live_observer import AttemptStore
+                                    att_store = AttemptStore(self.state_store.data_dir)
+                                    att_u = att_store.get_unresolved_recipients(strict=False)
+                                    for u, s in att_u.items():
+                                        if u not in unres_map:
+                                            unres_map[u] = s
+                                except Exception:
+                                    pass
+                            if normalize_username(str(username_val)) in unres_map:
+                                is_unresolved_override = True
+                        except Exception:
+                            pass
+
                     # If active DM page was closed, reset it so next recipient recreates cleanly
                     if self._active_dm_page is not None and getattr(self._active_dm_page, "is_closed", lambda: False)():
                         logger.info("Retained DM page was closed; recreating page for next recipient")
@@ -810,7 +1163,38 @@ class TikTokSender:
                                     self._report_recipient_result(abort_result, summary)
                                 break
 
-                    result = await self._send_recipient_with_retries(context, recipient)
+                    halt_after_page = self._check_halt_before_send(
+                        force=force,
+                        cancellation_token=cancellation_token,
+                    )
+                    if halt_after_page is not None:
+                        logger.info(
+                            "Batch execution %s by operator after page setup; halting prior to recipient dispatch.",
+                            halt_after_page,
+                        )
+                        break
+
+                    try:
+                        retry_call_kwargs = self._filter_service_kwargs(
+                            self._send_recipient_with_retries,
+                            {
+                                "expected_recipient_uid": bound_expected_uid,
+                                "retry_mode": retry_mode,
+                                "cancellation_token": cancellation_token,
+                                "force": force,
+                            },
+                        )
+                        result = await self._send_recipient_with_retries(
+                            context,
+                            recipient,
+                            **retry_call_kwargs,
+                        )
+                    except _RecipientHaltBeforeSend:
+                        logger.info(
+                            "Batch execution halted by operator pause/cancellation prior to recipient send submission."
+                        )
+                        break
+                    result.unresolved_override = is_unresolved_override
                 summary.add_result(result)
                 if result.status is RecipientStatus.SUCCESS:
                     self._persist_success(daily_state, result)
@@ -849,11 +1233,60 @@ class TikTokSender:
         self,
         context: Any,
         recipient: Mapping[str, Any],
+        *,
+        expected_recipient_uid: str | int | None = None,
+        retry_mode: bool = False,
+        cancellation_token: Any | None = None,
+        force: bool = False,
     ) -> RecipientResult:
         recipient_name = str(recipient.get("name") or "recipient")
         username_value = recipient.get("username")
         username = str(username_value) if username_value else None
         start_time = time.monotonic()
+
+        bound_expected_uid: str | None = None
+        if retry_mode or expected_recipient_uid is not None:
+            if self._check_halt_before_send(force=force, cancellation_token=cancellation_token) is not None:
+                raise _RecipientHaltBeforeSend()
+            bound_expected_uid = _normalize_positive_uid(expected_recipient_uid)
+            if bound_expected_uid is None:
+                return RecipientResult(
+                    recipient_name=recipient_name,
+                    username=username,
+                    selected_video=None,
+                    status=RecipientStatus.FAILED,
+                    delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT,
+                    attempts=0,
+                    error_message="Missing or invalid expected_recipient_uid for retry.",
+                    elapsed_seconds=time.monotonic() - start_time,
+                    selected_engine=getattr(self, "engine_id", "playwright"),
+                    send_action_reached=False,
+                )
+            try:
+                verified_username = await self._verify_live_profile_uid_for_expected(recipient, bound_expected_uid)
+                recipient_name = str(recipient.get("name") or recipient_name)
+                username = verified_username
+            except _RecipientUidRejectedError as exc:
+                logger.error(
+                    "Live profile UID verification rejected recipient %s (@%s, expected_uid=%s): %s",
+                    recipient_name,
+                    username,
+                    bound_expected_uid,
+                    exc,
+                )
+                return RecipientResult(
+                    recipient_name=recipient_name,
+                    username=username,
+                    selected_video=None,
+                    status=RecipientStatus.FAILED,
+                    delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT,
+                    attempts=0,
+                    error_message=self._error_message(exc),
+                    elapsed_seconds=time.monotonic() - start_time,
+                    recipient_uid=bound_expected_uid,
+                    selected_engine=getattr(self, "engine_id", "playwright"),
+                    send_action_reached=False,
+                )
 
         if not username:
             message = "Username is missing."
@@ -880,11 +1313,14 @@ class TikTokSender:
                 delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT,
                 error_message=self._error_message(exc),
                 elapsed_seconds=time.monotonic() - start_time,
+                recipient_uid=bound_expected_uid,
             )
 
         attempts_allowed = self._recipient_attempts_allowed()
         last_error: Exception | None = None
         for attempt in range(1, attempts_allowed + 1):
+            if self._check_halt_before_send(force=force, cancellation_token=cancellation_token) is not None:
+                raise _RecipientHaltBeforeSend()
             if is_context_closed(context):
                 last_error = RuntimeError("Browser context was closed during recipient send attempts.")
                 break
@@ -893,7 +1329,36 @@ class TikTokSender:
                 if self._active_dm_page is not None and getattr(self._active_dm_page, "is_closed", lambda: False)():
                     self._active_dm_page = None
 
-                await self._send_recipient_once(context, recipient, selected_video)
+                once_kwargs = self._filter_service_kwargs(
+                    self._send_recipient_once,
+                    {
+                        "expected_recipient_uid": bound_expected_uid,
+                        "cancellation_token": cancellation_token,
+                        "force": force,
+                    },
+                )
+                await self._send_recipient_once(
+                    context,
+                    recipient,
+                    selected_video,
+                    **once_kwargs,
+                )
+            except _RecipientHaltBeforeSend:
+                raise
+            except _RecipientUidRejectedError as exc:
+                return RecipientResult(
+                    recipient_name=str(recipient.get("name") or recipient_name),
+                    username=str(recipient.get("username") or username),
+                    selected_video=selected_video,
+                    status=RecipientStatus.FAILED,
+                    delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT,
+                    attempts=attempt,
+                    error_message=self._error_message(exc),
+                    elapsed_seconds=time.monotonic() - start_time,
+                    recipient_uid=bound_expected_uid,
+                    selected_engine=getattr(self, "engine_id", "playwright"),
+                    send_action_reached=False,
+                )
             except DeliveryUnconfirmedError as exc:
                 # Ambiguous delivery: Enter or submit was pressed, but verification timed out.
                 # Do NOT automatically retry during the same operation to avoid duplicate sends!
@@ -955,25 +1420,27 @@ class TikTokSender:
                     selected_video,
                 )
                 return RecipientResult(
-                    recipient_name=recipient_name,
-                    username=username,
+                    recipient_name=str(recipient.get("name") or recipient_name),
+                    username=str(recipient.get("username") or username),
                     selected_video=selected_video,
                     status=RecipientStatus.SUCCESS,
                     delivery_status=DeliveryStatus.VERIFIED,
                     attempts=attempt,
                     elapsed_seconds=time.monotonic() - start_time,
+                    recipient_uid=bound_expected_uid or _extract_strict_positive_uid(recipient),
                 )
 
         assert last_error is not None
         return RecipientResult(
-            recipient_name=recipient_name,
-            username=username,
+            recipient_name=str(recipient.get("name") or recipient_name),
+            username=str(recipient.get("username") or username),
             selected_video=selected_video,
             status=RecipientStatus.FAILED,
             delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT,
             attempts=attempts_allowed,
             error_message=self._error_message(last_error),
             elapsed_seconds=time.monotonic() - start_time,
+            recipient_uid=bound_expected_uid,
         )
 
     async def _send_recipient_once(
@@ -983,6 +1450,9 @@ class TikTokSender:
         selected_video: str,
         *,
         dm_page: Any = None,
+        expected_recipient_uid: str | None = None,
+        cancellation_token: Any | None = None,
+        force: bool = False,
     ) -> None:
         username = str(recipient["username"])
         configured_display_name = str(recipient.get("name") or "").strip()
@@ -994,7 +1464,22 @@ class TikTokSender:
                 configured_display_name or "recipient",
                 username,
             )
-            await self._send_raw_url_flow(context, recipient, selected_video, username=username, dm_page=target_dm_page)
+            raw_kwargs = self._filter_service_kwargs(
+                self._send_raw_url_flow,
+                {
+                    "username": username,
+                    "dm_page": target_dm_page,
+                    "expected_recipient_uid": expected_recipient_uid,
+                    "cancellation_token": cancellation_token,
+                    "force": force,
+                },
+            )
+            await self._send_raw_url_flow(
+                context,
+                recipient,
+                selected_video,
+                **raw_kwargs,
+            )
             return
 
         # Default: native_video_card
@@ -1004,17 +1489,52 @@ class TikTokSender:
             username,
         )
         try:
-            await self._send_native_card_flow(context, recipient, selected_video, username=username, dm_page=target_dm_page)
+            card_kwargs = self._filter_service_kwargs(
+                self._send_native_card_flow,
+                {
+                    "username": username,
+                    "dm_page": target_dm_page,
+                    "expected_recipient_uid": expected_recipient_uid,
+                    "cancellation_token": cancellation_token,
+                    "force": force,
+                },
+            )
+            await self._send_native_card_flow(
+                context,
+                recipient,
+                selected_video,
+                **card_kwargs,
+            )
+        except _RecipientUidRejectedError:
+            raise
         except DeliveryConfirmedNotSentError as exc:
             self._had_pre_send_failure = True
+            if self._check_halt_before_send(force=force, cancellation_token=cancellation_token) is not None:
+                raise _RecipientHaltBeforeSend() from exc
             if self.allow_raw_url_fallback and not self.keep_page_on_pre_send_failure:
+                username = str(recipient.get("username") or username)
                 logger.warning(
                     "native_video_card: Sharing failed before submit for %s (@%s): %s; falling back to raw_url",
                     configured_display_name or "recipient",
                     username,
                     exc,
                 )
-                await self._send_raw_url_flow(context, recipient, selected_video, username=username, dm_page=target_dm_page)
+                fallback_kwargs = self._filter_service_kwargs(
+                    self._send_raw_url_flow,
+                    {
+                        "username": username,
+                        "dm_page": target_dm_page,
+                        "expected_recipient_uid": expected_recipient_uid,
+                        "cancellation_token": cancellation_token,
+                        "force": force,
+                    },
+                )
+                await self._send_raw_url_flow(
+                    context,
+                    recipient,
+                    selected_video,
+                    **fallback_kwargs,
+                )
             else:
                 raise
 
@@ -1026,9 +1546,15 @@ class TikTokSender:
         username: str,
         *,
         dm_page: Any = None,
+        expected_recipient_uid: str | None = None,
+        cancellation_token: Any | None = None,
+        force: bool = False,
     ) -> None:
         configured_display_name = str(recipient.get("name") or "").strip()
-        canonical_url, video_id = resolve_canonical_video(selected_video)
+        try:
+            canonical_url, video_id = resolve_canonical_video(selected_video)
+        except Exception as exc:
+            raise DeliveryConfirmedNotSentError(f"Content classification rejected: {exc}") from exc
 
         reused_page = dm_page is not None
         send_submitted = False
@@ -1046,17 +1572,27 @@ class TikTokSender:
             nonlocal send_submitted
             send_submitted = True
 
+        def check_pre_send_halt() -> None:
+            if self._check_halt_before_send(force=force, cancellation_token=cancellation_token) is not None:
+                raise _RecipientHaltBeforeSend()
+
+        def guarded_recovered(new_name: str, new_user: str, uid: int) -> None:
+            if expected_recipient_uid is not None and int(uid) != int(expected_recipient_uid):
+                raise _RecipientUidRejectedError(
+                    f"Recovered profile UID {uid} does not match expected UID {expected_recipient_uid}."
+                )
+            self._on_recipient_recovered(recipient, new_name, new_user, uid)
+
         try:
+            check_pre_send_halt()
             # 1. Open recipient's DM conversation first to verify recipient and count initial messages
             t_select = time.monotonic()
-            user_id = self._get_recipient_user_id(recipient)
+            user_id = int(expected_recipient_uid) if expected_recipient_uid is not None else self._get_recipient_user_id(recipient)
             select_kwargs: dict[str, Any] = {
                 "configured_display_name": configured_display_name or None,
                 "user_id": user_id,
                 "profile_resolver": self._resolve_profile,
-                "on_recipient_recovered": lambda new_name, new_user, uid: self._on_recipient_recovered(
-                    recipient, new_name, new_user, uid
-                ),
+                "on_recipient_recovered": guarded_recovered,
             }
             if reused_page:
                 select_kwargs["reuse_existing_page"] = True
@@ -1091,6 +1627,9 @@ class TikTokSender:
                 username,
             )
 
+            # Re-check pause/cancellation before opening video page or initiating share
+            check_pre_send_halt()
+
             # 2. Open video page in separate page and execute native share
             t_video = time.monotonic()
             if is_context_closed(context):
@@ -1098,14 +1637,26 @@ class TikTokSender:
             video_page = await context.new_page()
             try:
                 try:
+                    share_kwargs = self._filter_service_kwargs(
+                        self._share_video_card,
+                        {
+                            "recipient": recipient,
+                            "canonical_url": canonical_url,
+                            "video_id": video_id,
+                            "on_pre_send": check_pre_send_halt,
+                            "on_submitted": mark_submitted,
+                        },
+                    )
                     await self._share_video_card(
                         video_page,
-                        recipient=recipient,
-                        canonical_url=canonical_url,
-                        video_id=video_id,
-                        on_submitted=mark_submitted,
+                        **share_kwargs,
                     )
-                except (asyncio.CancelledError, DeliveryConfirmedNotSentError, DeliveryUnconfirmedError):
+                except (
+                    asyncio.CancelledError,
+                    _RecipientHaltBeforeSend,
+                    DeliveryConfirmedNotSentError,
+                    DeliveryUnconfirmedError,
+                ):
                     raise
                 except Exception as exc:
                     if send_submitted:
@@ -1188,6 +1739,9 @@ class TikTokSender:
         username: str,
         *,
         dm_page: Any = None,
+        expected_recipient_uid: str | None = None,
+        cancellation_token: Any | None = None,
+        force: bool = False,
     ) -> None:
         configured_display_name = str(recipient.get("name") or "").strip()
         reused_page = dm_page is not None
@@ -1200,16 +1754,27 @@ class TikTokSender:
 
         page = dm_page
         delivery_verified = False
+
+        def check_pre_send_halt() -> None:
+            if self._check_halt_before_send(force=force, cancellation_token=cancellation_token) is not None:
+                raise _RecipientHaltBeforeSend()
+
+        def guarded_recovered(new_name: str, new_user: str, uid: int) -> None:
+            if expected_recipient_uid is not None and int(uid) != int(expected_recipient_uid):
+                raise _RecipientUidRejectedError(
+                    f"Recovered profile UID {uid} does not match expected UID {expected_recipient_uid}."
+                )
+            self._on_recipient_recovered(recipient, new_name, new_user, uid)
+
         try:
+            check_pre_send_halt()
             t_select = time.monotonic()
-            user_id = self._get_recipient_user_id(recipient)
+            user_id = int(expected_recipient_uid) if expected_recipient_uid is not None else self._get_recipient_user_id(recipient)
             select_kwargs: dict[str, Any] = {
                 "configured_display_name": configured_display_name or None,
                 "user_id": user_id,
                 "profile_resolver": self._resolve_profile,
-                "on_recipient_recovered": lambda new_name, new_user, uid: self._on_recipient_recovered(
-                    recipient, new_name, new_user, uid
-                ),
+                "on_recipient_recovered": guarded_recovered,
             }
             if reused_page:
                 select_kwargs["reuse_existing_page"] = True
@@ -1242,8 +1807,20 @@ class TikTokSender:
                 username,
             )
 
+            check_pre_send_halt()
             t_send = time.monotonic()
-            await self._send_message(page, selected_video, username=username)
+            msg_kwargs = self._filter_service_kwargs(
+                self._send_message,
+                {
+                    "username": username,
+                    "on_pre_send": check_pre_send_halt,
+                },
+            )
+            await self._send_message(
+                page,
+                selected_video,
+                **msg_kwargs,
+            )
             delivery_verified = True
             logger.info("Timing: Video send operation took %.2fs for %s", time.monotonic() - t_send, username)
 
@@ -1580,6 +2157,25 @@ class TikTokSender:
                         ):
                             explicit_trues.append("custom_cb[class]=positive")
 
+            # 2c. TikTok share avatar checkmark SVG (rect fill #FE2C55)
+            try:
+                checkmark_svg = item.locator("svg:has(rect[fill*='FE2C55' i]), svg rect[fill*='FE2C55' i]")
+                has_check = (
+                    hasattr(checkmark_svg, "count")
+                    and callable(checkmark_svg.count)
+                    and await checkmark_svg.count() > 0
+                )
+                if has_check:
+                    explicit_trues.append("avatar_checkmark[fill=#FE2C55]=true")
+                else:
+                    get_item_attr = getattr(item, "get_attribute", None)
+                    if callable(get_item_attr):
+                        e2e_val = await item.get_attribute("data-e2e")
+                        if parse_share_avatar_username(e2e_val) is not None:
+                            explicit_falses.append("avatar_checkmark[absent]=false")
+            except Exception:
+                pass
+
         # Check explicit conflicts between true and false signals
         if explicit_trues and explicit_falses:
             logger.warning(
@@ -1709,7 +2305,7 @@ class TikTokSender:
             containers = page.locator(".TUXModal [class*='DivUserItemContainer'], .TUXModal [data-e2e*='share-user-item']")
             count = await containers.count() if hasattr(containers, "count") and callable(containers.count) else 0
             if count == 0:
-                avatar_containers = page.locator(".TUXModal [data-e2e^='share-']")
+                avatar_containers = page.locator(".TUXModal [class*='DivActionContainer']:has([data-e2e^='share-']), .TUXModal [data-e2e^='share-']:not([data-e2e='share-group']):not([data-e2e='share-avatar'])")
                 count = await avatar_containers.count() if hasattr(avatar_containers, "count") and callable(avatar_containers.count) else 0
                 if count > 0:
                     containers = avatar_containers
@@ -1754,17 +2350,24 @@ class TikTokSender:
                 )
                 return False
 
-            _, row_usernames = selected_rows[0]
+            sel_row_item, row_usernames = selected_rows[0]
             # Require that row's authoritative username to exactly match the intended username
             if norm_target not in row_usernames:
-                reason = f"selected row authoritative username {row_usernames} does not match intended @{norm_target}"
-                self._last_recipient_selection_failure_reason = reason
-                logger.warning(
-                    "Recipient selection check failed for @%s: %s",
-                    norm_target,
-                    reason,
-                )
-                return False
+                e2e_attr = None
+                get_r_attr = getattr(sel_row_item, "get_attribute", None)
+                if callable(get_r_attr):
+                    e2e_attr = await sel_row_item.get_attribute("data-e2e")
+                if e2e_attr and parse_share_avatar_username(e2e_attr) == norm_target:
+                    pass
+                else:
+                    reason = f"selected row authoritative username {row_usernames} does not match intended @{norm_target}"
+                    self._last_recipient_selection_failure_reason = reason
+                    logger.warning(
+                        "Recipient selection check failed for @%s: %s",
+                        norm_target,
+                        reason,
+                    )
+                    return False
 
             self._last_recipient_selection_failure_reason = None
             return True
@@ -1781,6 +2384,7 @@ class TikTokSender:
         canonical_url: str,
         video_id: str,
         *,
+        on_pre_send: Callable[[], None] | None = None,
         on_submitted: Callable[[], None] | None = None,
     ) -> None:
         """Open the video page, use TikTok's Share to friends dialog, and click Send.
@@ -1827,7 +2431,10 @@ class TikTokSender:
 
         try:
             share_btn = page.locator("[data-e2e='share-icon'], [aria-label*='Share' i]").first
-            await share_btn.wait_for(state="visible", timeout=self.action_timeout_ms)
+            await share_btn.wait_for(
+                state="visible",
+                timeout=max(self.action_timeout_ms, self.content_ready_timeout_ms),
+            )
             await share_btn.click(timeout=self.action_timeout_ms)
         except Exception as exc:
             raise DeliveryConfirmedNotSentError(
@@ -1836,62 +2443,115 @@ class TikTokSender:
 
         await self._handle_tiktok_interruptions(page)
 
-        # 3. Switch to 'Send to friends' search view if search navbar button exists
         try:
-            search_nav_btn = page.locator(
-                ".TUXModalNavBar-leading button, .TUXModal button:has(svg.flip-rtl), .TUXModal .TUXNavBarIconButton"
-            ).first
-            if await search_nav_btn.count() > 0 and await search_nav_btn.is_visible():
-                await search_nav_btn.click(timeout=self.action_timeout_ms)
-        except Exception as exc:
-            logger.debug("Note while opening Send to friends search view: %s", exc)
+            modal = page.locator(".TUXModal, [class*='ModalContent']").first
+            await modal.wait_for(state="visible", timeout=self.action_timeout_ms)
+        except Exception:
+            pass
 
-        # 4. Search for recipient
         try:
-            search_input = page.locator(
-                ".TUXModal input.TUXTextInputCore-input, .TUXModal input[placeholder*='Search' i]"
-            ).first
-            if await search_input.count() > 0:
-                await search_input.wait_for(state="visible", timeout=self.action_timeout_ms)
-                if hasattr(search_input, "fill"):
-                    await search_input.fill("")
-                if hasattr(search_input, "type"):
-                    await search_input.type(username or configured_display_name)
-                await asyncio.sleep(0.5)
-        except Exception as exc:
-            logger.warning(
-                "Could not type into friends search box: %s; checking visible list",
-                exc,
-            )
+            # Check if the target recipient is directly available in the initial share modal
+            is_direct_available = False
+            direct_avatar = page.locator(f".TUXModal [data-e2e='share-{target_norm}']").first
+            try:
+                # Wait briefly for initial action row / avatar buttons to mount
+                any_avatar = page.locator(
+                    ".TUXModal [data-e2e^='share-']:not([data-e2e='share-group']):not([data-e2e='share-avatar'])"
+                ).first
+                if not (hasattr(any_avatar, "count") and callable(any_avatar.count) and await any_avatar.count() > 0):
+                    if hasattr(any_avatar, "wait_for") and callable(any_avatar.wait_for):
+                        await any_avatar.wait_for(state="visible", timeout=1500)
+            except Exception:
+                pass
 
-        # 5. Select recipient row strictly by verifiable username
-        try:
-            containers = page.locator(".TUXModal [class*='DivUserItemContainer'], .TUXModal [data-e2e*='share-user-item']")
-            count = await containers.count()
+            try:
+                if (
+                    hasattr(direct_avatar, "count")
+                    and callable(direct_avatar.count)
+                    and await direct_avatar.count() > 0
+                ):
+                    if hasattr(direct_avatar, "is_visible") and callable(direct_avatar.is_visible):
+                        is_direct_available = await direct_avatar.is_visible()
+                    else:
+                        is_direct_available = True
+            except Exception:
+                is_direct_available = False
 
-            # If no containers found via user item selectors, try initial horizontal avatar buttons
-            if count == 0:
-                avatar_containers = page.locator(".TUXModal [data-e2e^='share-']")
-                count = await avatar_containers.count()
-                if count > 0:
-                    containers = avatar_containers
+            if is_direct_available:
+                logger.info("Found direct share button for @%s in initial modal", target_norm)
+                matching_items = [(direct_avatar, {target_norm})]
+            else:
+                # 3. Switch to 'Send to friends' search view if search navbar button exists
+                try:
+                    search_nav_btn = page.locator(
+                        ".TUXModalNavBar-leading button, .TUXModal button:has(svg.flip-rtl), .TUXModal button.TUXNavBarIconButton:not([aria-label*='close' i])"
+                    ).first
+                    if await search_nav_btn.count() > 0 and await search_nav_btn.is_visible():
+                        await search_nav_btn.click(timeout=self.action_timeout_ms)
+                except Exception as exc:
+                    logger.debug("Note while opening Send to friends search view: %s", exc)
 
-            matching_items: list[tuple[Any, set[str]]] = []
+                # 4. Search for recipient
+                try:
+                    search_input = page.locator(
+                        ".TUXModal input.TUXTextInputCore-input, .TUXModal input[placeholder*='Search' i]"
+                    ).first
+                    if await search_input.count() > 0:
+                        await search_input.wait_for(state="visible", timeout=self.action_timeout_ms)
+                        if hasattr(search_input, "fill"):
+                            await search_input.fill("")
+                        if hasattr(search_input, "type"):
+                            await search_input.type(username or configured_display_name)
+                        await asyncio.sleep(0.5)
+                except Exception as exc:
+                    logger.warning(
+                        "Could not type into friends search box: %s; checking visible list",
+                        exc,
+                    )
 
-            for i in range(count):
-                item = containers.nth(i)
-                row_usernames = await self._extract_share_row_usernames(item)
-                if target_norm in row_usernames:
-                    matching_items.append((item, row_usernames))
+                # 5. Select recipient row strictly by verifiable username with bounded wait
+                try:
+                    deadline = time.monotonic() + min(self.action_timeout_ms / 1000.0, 5.0)
+                    matching_items = []
+                    last_extracted = []
+                    count = 0
 
-            if len(matching_items) == 0:
-                logger.warning(
-                    "Recipient selection check failed for @%s: recipient not found with exact verifiable username in share list. Send button was NOT clicked.",
-                    username,
-                )
-                raise DeliveryConfirmedNotSentError(
-                    f"Recipient @{username} not found with exact verifiable username in TikTok share friends list; Send was not clicked."
-                )
+                    while True:
+                        containers = page.locator(".TUXModal [class*='DivUserItemContainer'], .TUXModal [data-e2e*='share-user-item']")
+                        count = await containers.count()
+
+                        # If no containers found via user item selectors, try initial horizontal avatar buttons
+                        if count == 0:
+                            avatar_containers = page.locator(".TUXModal [class*='DivActionContainer']:has([data-e2e^='share-']), .TUXModal [data-e2e^='share-']:not([data-e2e='share-group']):not([data-e2e='share-avatar'])")
+                            count = await avatar_containers.count()
+                            if count > 0:
+                                containers = avatar_containers
+
+                        matching_items = []
+                        last_extracted = []
+                        for i in range(count):
+                            item = containers.nth(i)
+                            row_usernames = await self._extract_share_row_usernames(item)
+                            last_extracted.append((i, row_usernames))
+                            if target_norm in row_usernames:
+                                matching_items.append((item, row_usernames))
+
+                        if matching_items or time.monotonic() >= deadline:
+                            break
+                        await asyncio.sleep(0.5)
+
+                    if len(matching_items) == 0:
+                        logger.warning(
+                            "Recipient selection check failed for @%s: recipient not found with exact verifiable username in share list (checked %d items: %s). Send button was NOT clicked.",
+                            username,
+                            count,
+                            last_extracted,
+                        )
+                        raise DeliveryConfirmedNotSentError(
+                            f"Recipient @{username} not found with exact verifiable username in TikTok share friends list; Send was not clicked."
+                        )
+                except DeliveryConfirmedNotSentError:
+                    raise
             if len(matching_items) > 1:
                 logger.warning(
                     "Recipient selection check failed for @%s: found %d ambiguous matches in share list. Send button was NOT clicked.",
@@ -1951,6 +2611,13 @@ class TikTokSender:
             ) from exc
 
         # 7. Click Send button - submission boundary
+        if on_pre_send is not None:
+            try:
+                on_pre_send()
+            except _RecipientHaltBeforeSend:
+                raise
+            except Exception as exc:
+                logger.warning("on_pre_send hook error: %s", exc)
         try:
             try:
                 await send_btn.click(timeout=self.action_timeout_ms)
@@ -1976,7 +2643,8 @@ class TikTokSender:
                 configured_display_name or "recipient",
                 username,
             )
-            await asyncio.sleep(1.0)
+            # Maintain active video page for bounded WebSocket capture window (up to 3.0s)
+            await asyncio.sleep(2.5)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1984,7 +2652,14 @@ class TikTokSender:
                 f"Exception after Send button click in native share dialog: {exc}"
             ) from exc
 
-    async def _send_message(self, page: Any, message: str, username: str | None = None) -> None:
+    async def _send_message(
+        self,
+        page: Any,
+        message: str,
+        username: str | None = None,
+        *,
+        on_pre_send: Callable[[], None] | None = None,
+    ) -> None:
         """Type and submit a message, then wait for observable evidence of delivery."""
 
         # 1. Verify chat header recipient matches if known
@@ -2003,15 +2678,21 @@ class TikTokSender:
         # 2. Count existing chat items before typing
         initial_item_count = await self._count_chat_items(page)
 
+        if on_pre_send is not None:
+            on_pre_send()
+
         # 3. Enter message into composer
         try:
             input_locator = await self.recipient_service.wait_for_message_input(page)
             await input_locator.click()
             await page.keyboard.type(message)
-        except (asyncio.CancelledError, DeliveryConfirmedNotSentError):
+        except (asyncio.CancelledError, _RecipientHaltBeforeSend, DeliveryConfirmedNotSentError):
             raise
         except Exception as exc:
             raise DeliveryConfirmedNotSentError(f"Failed to enter message into composer: {exc}") from exc
+
+        if on_pre_send is not None:
+            on_pre_send()
 
         # 4. Submit message via Enter
         try:
@@ -2238,27 +2919,99 @@ class TikTokSender:
         daily_state: DailyState,
         *,
         force: bool,
+        override_unresolved: bool = False,
     ) -> RecipientResult | None:
         username_value = recipient.get("username")
         username = str(username_value) if username_value else None
-        if force or not username or not daily_state.is_completed(username):
+        if not username:
             return None
 
-        completion = daily_state.recipients[normalize_username(username)]
-        recipient_name = str(recipient.get("name") or "recipient")
-        return RecipientResult(
-            recipient_name=recipient_name,
-            username=username,
-            selected_video=completion.video,
-            status=RecipientStatus.SKIPPED,
-            delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT,
-            attempts=0,
-            error_message=(
-                f"Already sent successfully on {daily_state.date}; "
-                "use force=True to send again."
-            ),
-            elapsed_seconds=0.0,
-        )
+        norm_username = normalize_username(username)
+
+        # 1. Already-completed guard: ordinary force bypasses this check
+        if not force and daily_state.is_completed(username):
+            completion = daily_state.recipients[norm_username]
+            recipient_name = str(recipient.get("name") or "recipient")
+            return RecipientResult(
+                recipient_name=recipient_name,
+                username=username,
+                selected_video=completion.video,
+                status=RecipientStatus.SKIPPED,
+                delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT,
+                attempts=0,
+                error_message=(
+                    f"Already sent successfully on {daily_state.date}; "
+                    "use force=True to send again."
+                ),
+                elapsed_seconds=0.0,
+            )
+
+        # 2. Unresolved prior submission guard: ordinary force DOES NOT bypass this!
+        # Requires explicit override_unresolved=True.
+        # Cross-day protection: checks all history records across logical dates.
+        if self.history_store:
+            try:
+                if hasattr(self.history_store, "get_all_unresolved_recipients"):
+                    unresolved_map = self.history_store.get_all_unresolved_recipients()
+                elif hasattr(self.history_store, "get_unresolved_recipients_for_date"):
+                    unresolved_map = self.history_store.get_unresolved_recipients_for_date(
+                        daily_state.date, daily_state.timezone
+                    )
+                else:
+                    unresolved_map = {}
+            except Exception as exc:
+                logger.error("Failed to read history store to verify unresolved recipients: %s", exc)
+                raise HistoryReadError(f"Cannot verify unresolved recipient history: {exc}") from exc
+
+            # Cross-engine check: also inspect AttemptStore for unconfirmed attempts from any engine
+            if hasattr(self, "state_store") and self.state_store and hasattr(self.state_store, "data_dir"):
+                try:
+                    from daily_streak.live_observer import AttemptStore
+                    att_store = AttemptStore(self.state_store.data_dir)
+                    att_unresolved = att_store.get_unresolved_recipients(strict=True)
+                    for u, s in att_unresolved.items():
+                        if u not in unresolved_map:
+                            unresolved_map[u] = s
+                except HistoryReadError:
+                    raise
+                except Exception as exc:
+                    logger.debug("Failed to check attempt store for unresolved in Playwright sender: %s", exc)
+
+            if norm_username in unresolved_map:
+                prior_state = unresolved_map[norm_username]
+                recipient_name = str(recipient.get("name") or "recipient")
+                if not override_unresolved:
+                    logger.warning(
+                        "Skipping send for %s (@%s): prior submission is unresolved (%s). "
+                        "Ordinary --force does not bypass unresolved hold. Use --override-unresolved to override.",
+                        recipient_name,
+                        username,
+                        prior_state,
+                    )
+                    return RecipientResult(
+                        recipient_name=recipient_name,
+                        username=username,
+                        selected_video=None,
+                        status=RecipientStatus.SKIPPED,
+                        delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT,
+                        attempts=0,
+                        error_message=(
+                            f"Prior submission for @{username} is unresolved "
+                            f"({prior_state}); ordinary force does not bypass unresolved hold. "
+                            "Use --override-unresolved to override."
+                        ),
+                        elapsed_seconds=0.0,
+                    )
+                else:
+                    logger.warning(
+                        "EXPLICIT MANUAL OVERRIDE: Overriding unresolved hold for %s (@%s) "
+                        "(prior state: %s). Duplicate message delivery may occur!",
+                        recipient_name,
+                        username,
+                        prior_state,
+                    )
+
+        return None
 
     def _persist_success(self, daily_state: DailyState, result: RecipientResult) -> None:
         """Persist success before advancing to the next recipient."""
@@ -2284,6 +3037,10 @@ class TikTokSender:
 
     def _report_recipient_result(self, result: RecipientResult, summary: RunSummary) -> None:
         """Notify an optional UI adapter after the result has been persisted."""
+        if result.selected_engine is None:
+            result.selected_engine = getattr(self, "engine_id", "playwright")
+        if summary.selected_engine is None:
+            summary.selected_engine = getattr(self, "engine_id", "playwright")
 
         if self.on_recipient_result is None:
             return
@@ -2294,12 +3051,36 @@ class TikTokSender:
 
     def _load_daily_state(self) -> DailyState:
         current = self._logical_now()
-        return self.state_store.load(current.date().isoformat(), self.schedule_timezone)
+        cur_date = current.date().isoformat()
+        state = self.state_store.load(cur_date, self.schedule_timezone)
+        from daily_streak.state import DailyStateStore
+
+        if isinstance(self.state_store, DailyStateStore):
+            attempt_store = None
+            try:
+                from daily_streak.live_observer import AttemptStore
+
+                attempt_store = AttemptStore(self.state_store.data_dir)
+                attempt_store.recover_in_progress_attempts(self.history_store)
+            except Exception as exc:
+                logger.warning("AttemptStore recovery check error: %s", exc)
+            state = self.state_store.reconcile_with_history(
+                state,
+                self.history_store,
+                attempt_store=attempt_store,
+                strict=True,
+            )
+        return state
 
     def _new_summary(self) -> RunSummary:
         return RunSummary(started_at=self._now_utc())
 
     def _finish_run(self, summary: RunSummary) -> RunSummary:
+        if summary.selected_engine is None:
+            summary.selected_engine = getattr(self, "engine_id", "playwright")
+        for r in summary.results:
+            if r.selected_engine is None:
+                r.selected_engine = getattr(self, "engine_id", "playwright")
         summary.finish(self._now_utc())
         try:
             self.history_store.append(summary)

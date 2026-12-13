@@ -20,8 +20,10 @@ class DeliveryStatus(str, Enum):
     """The delivery verification state of an attempted message."""
 
     VERIFIED = "verified"
+    VERIFIED_MANUAL = "verified_manual"
     CONFIRMED_NOT_SENT = "confirmed_not_sent"
     UNCONFIRMED = "unconfirmed"
+    ACKNOWLEDGED_UNCONFIRMED = "acknowledged_unconfirmed"
 
 
 @dataclass(slots=True)
@@ -36,13 +38,21 @@ class RecipientResult:
     error_message: str | None = None
     elapsed_seconds: float | None = None
     delivery_status: DeliveryStatus | None = None
+    unresolved_override: bool = False
+    verification_source: str | None = None
+    manual_confirmation: dict[str, object] | None = None
+    selected_engine: str | None = None
+    recipient_uid: str | None = None
+    conversation_id: str | None = None
+    is_dry_run: bool = False
+    send_action_reached: bool = False
 
     @property
     def succeeded(self) -> bool:
         return self.status is RecipientStatus.SUCCESS
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "recipient_name": self.recipient_name,
             "username": self.username,
             "selected_video": self.selected_video,
@@ -51,7 +61,22 @@ class RecipientResult:
             "error_message": self.error_message,
             "elapsed_seconds": self.elapsed_seconds,
             "delivery_status": self.delivery_status.value if self.delivery_status else None,
+            "unresolved_override": self.unresolved_override,
         }
+        if self.verification_source is not None:
+            payload["verification_source"] = self.verification_source
+        if self.manual_confirmation is not None:
+            payload["manual_confirmation"] = self.manual_confirmation
+        if self.selected_engine is not None:
+            payload["selected_engine"] = self.selected_engine
+        if self.recipient_uid is not None:
+            payload["recipient_uid"] = self.recipient_uid
+        if self.conversation_id is not None:
+            payload["conversation_id"] = self.conversation_id
+        if self.is_dry_run:
+            payload["is_dry_run"] = self.is_dry_run
+        payload["send_action_reached"] = self.send_action_reached
+        return payload
 
 
 @dataclass(slots=True)
@@ -62,6 +87,7 @@ class RunSummary:
     started_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     finished_at: datetime | None = None
     setup_error: str | None = None
+    selected_engine: str | None = None
 
     def add_result(self, result: RecipientResult) -> None:
         self.results.append(result)
@@ -87,6 +113,17 @@ class RunSummary:
     @property
     def unconfirmed_count(self) -> int:
         return sum(result.status is RecipientStatus.UNCONFIRMED for result in self.results)
+
+    @property
+    def acknowledged_unconfirmed_count(self) -> int:
+        return sum(
+            result.delivery_status is DeliveryStatus.ACKNOWLEDGED_UNCONFIRMED
+            for result in self.results
+        )
+
+    @property
+    def unresolved_override_count(self) -> int:
+        return sum(result.unresolved_override for result in self.results)
 
     @property
     def skipped_count(self) -> int:

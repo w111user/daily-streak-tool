@@ -1,0 +1,73 @@
+{
+  "engine": {
+    "mode": "rust_wss"
+  },
+  "schedule": {
+    "time": "00:00",
+    "timezone": "Asia/Ho_Chi_Minh",
+    "run_on_start": false
+  },
+  "cookie_file": "session/cookies.json",
+  "tiktok": {
+    "headless": true,
+    "message_delay_seconds": [8, 18],
+    "navigation_timeout_ms": 60000,
+    "action_timeout_ms": 10000,
+    "content_ready_timeout_ms": 45000,
+    "dm_readiness_timeout_ms": 45000,
+    "dm_load_attempts": 2,
+    "probe_timeout_ms": 750,
+    "low_memory_mode": false,
+    "low_memory_stabilization_seconds": 4.0,
+    "persistent_context": true,
+    "recipient_retries": 1,
+    "message_format": "native_video_card",
+    "allow_raw_url_fallback": false,
+    "keep_page_on_pre_send_failure": false
+  },
+  "runtime": {
+    "run_lock_stale_seconds": 21600
+  },
+  "recipients": [
+    {
+      "name": "Example Friend",
+      "username": "example_tiktok_user"
+    }
+  ],
+  "videos": [
+    "https://www.tiktok.com/@example/video/1234567890123456789"
+  ],
+  "telegram": {
+    "enabled": false,
+    "bot_token": "PASTE_BOT_TOKEN_HERE",
+    "chat_id": "PASTE_CHAT_ID_HERE",
+    "commands_enabled": false,
+    "authorized_users": {
+      "owners": [],
+      "operators": [],
+      "viewers": []
+    },
+    "operator_auth": {
+      "enabled": false,
+      "password_hash": "",
+      "session_policy": {
+        "idle_timeout_minutes": 60,
+        "absolute_timeout_hours": 12,
+        "warning_before_expiry_minutes": 5
+      },
+      "max_failed_attempts": 5,
+      "lockout_minutes": 15,
+      "sessions": {},
+      "rate_limits": {}
+    }
+  },
+  "daemon": {
+    "service_backend": "systemd",
+    "systemd_service": "daily-streak.service",
+    "systemd_scope": "user"
+  },
+  "android": {
+    "device_id": null,
+    "adb_path": "adb"
+  }
+}

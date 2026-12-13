@@ -63,15 +63,34 @@ def create_sender(
     *,
     on_recipient_result: Callable[[Any, RunSummary], None] | None = None,
     config_path: str | Path | None = None,
+    engine_override: str | None = None,
     **kwargs: Any,
 ) -> Any:
-    """Construct the standard shared sender without importing GUI code."""
+    """Construct the configured delivery engine sender."""
+
+    from daily_streak.delivery_engine import EngineMode, resolve_engine_mode
+
+    engine_mode = resolve_engine_mode(config, cli_override=engine_override)
+    resolved_config_path = config_path or config.get("_config_path") or config.get("config_path")
+
+    if engine_mode == EngineMode.RUST_WSS.value:
+        from daily_streak.notifications import Notifier
+        from daily_streak.rust_adapter import RustTikTokAdapter
+        from daily_streak.videos import VideoPool
+
+        return RustTikTokAdapter(
+            config,
+            Notifier(config),
+            VideoPool(config),
+            on_recipient_result=on_recipient_result,
+            config_path=resolved_config_path,
+            **kwargs,
+        )
 
     from daily_streak.notifications import Notifier
     from daily_streak.sender import TikTokSender
     from daily_streak.videos import VideoPool
 
-    resolved_config_path = config_path or config.get("_config_path") or config.get("config_path")
     return TikTokSender(
         config,
         Notifier(config),
@@ -101,14 +120,16 @@ class DaemonRunner:
         lock: DaemonLock | None = None,
         notifier_factory: Callable[[Mapping[str, Any]], Any] | None = None,
         pause_store: Any | None = None,
+        engine_override: str | None = None,
     ) -> None:
         self.config_path = Path(config_path)
         self.account_name = str(account_name).strip() if account_name else None
         self.config_loader = config_loader
-        self.sender_factory = sender_factory
+        self.sender_factory = sender_factory or create_sender
         self.lock = lock
         self.notifier_factory = notifier_factory
         self.pause_store = pause_store
+        self.engine_override = engine_override
         self._run_guard = asyncio.Lock()
 
     @property
@@ -144,11 +165,51 @@ class DaemonRunner:
                     return None
 
             config["_config_path"] = str(self.config_path.resolve())
+            factory_kwargs: dict[str, Any] = {}
             if supports_kwarg(self.sender_factory, "config_path"):
-                sender = self.sender_factory(config, config_path=self.config_path)
-            else:
-                sender = self.sender_factory(config)
+                factory_kwargs["config_path"] = self.config_path
+            if self.engine_override and supports_kwarg(self.sender_factory, "engine_override"):
+                factory_kwargs["engine_override"] = self.engine_override
+
+            sender = None
+            try:
+                sender = self.sender_factory(config, **factory_kwargs)
+            except Exception as exc:
+                logger.exception("%sSender creation failed: %s", self._log_prefix, exc)
+                data_dir = get_data_dir(config, account_name=self.account_name)
+                history_store = RunHistoryStore(data_dir)
+                now_utc = datetime.now(timezone.utc)
+                summary = RunSummary(
+                    started_at=now_utc,
+                    setup_error=f"Sender initialization failed: {exc}",
+                ).finish(now_utc)
+                try:
+                    history_store.append(summary)
+                except Exception:
+                    logger.exception("%sFailed to record failed run summary to history store", self._log_prefix)
+                raise
+
+            # Scheduler preflight: validate session & device context before processing recipients
+            if hasattr(sender, "validate_preflight") and callable(sender.validate_preflight):
+                try:
+                    sender.validate_preflight()
+                except Exception as exc:
+                    logger.error("%sScheduler preflight check failed: %s", self._log_prefix, exc)
+                    data_dir = get_data_dir(config, account_name=self.account_name)
+                    history_store = RunHistoryStore(data_dir)
+                    now_utc = datetime.now(timezone.utc)
+                    summary = RunSummary(
+                        started_at=now_utc,
+                        setup_error=f"Scheduler preflight check failed: {exc}",
+                    ).finish(now_utc)
+                    try:
+                        history_store.append(summary)
+                    except Exception:
+                        logger.exception("%sFailed to record failed run summary to history store", self._log_prefix)
+                    return summary
+
             summary = await sender.send_daily_links()
+
             logger.info(
                 "%sSender run completed: %d success, %d failed, %d unconfirmed, %d skipped",
                 self._log_prefix,
@@ -261,10 +322,12 @@ class DaemonManager:
         now_provider: Callable[[], datetime] | None = None,
         popen_factory: Callable[..., Any] | None = None,
         startup_timeout: float = 3.0,
+        engine_override: str | None = None,
     ) -> None:
         self.config_path = Path(config_path)
         self.account_name = str(account_name).strip() if account_name else None
         self.config_loader = config_loader
+        self.engine_override = engine_override
         self._lock = lock
         self._process_is_daemon = process_is_daemon
         self._now_provider = now_provider or (lambda: datetime.now(timezone.utc))
@@ -346,7 +409,12 @@ class DaemonManager:
             result["account_name"] = self.account_name
         return result
 
-    def start(self, startup_timeout: float | None = None) -> int:
+    def start(
+        self,
+        startup_timeout: float | None = None,
+        *,
+        engine_override: str | None = None,
+    ) -> int:
         """Start the background daemon process detached, returning its PID."""
         if not self._start_lock.acquire(blocking=False):
             raise DaemonProcessError("Daemon startup is already in progress.")
@@ -395,6 +463,9 @@ class DaemonManager:
                 "-m",
                 "daily_streak.cli",
             ]
+            eff_engine = engine_override or self.engine_override
+            if eff_engine:
+                cmd.extend(["--engine", eff_engine])
             if self.account_name:
                 cmd.extend(["--account", self.account_name])
             cmd.extend([

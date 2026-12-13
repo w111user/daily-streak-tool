@@ -455,10 +455,10 @@ class AccountManager:
                 )
         return results
 
-    def start_daemon(self, name: str) -> int:
+    def start_daemon(self, name: str, *, engine_override: str | None = None) -> int:
         """Start daemon for the named account."""
         mgr = self.get_daemon_manager(name)
-        return mgr.start()
+        return mgr.start(engine_override=engine_override)
 
     def stop_daemon(self, name: str, timeout: float = 10.0) -> bool:
         """Stop daemon for the named account."""

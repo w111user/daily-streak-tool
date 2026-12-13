@@ -103,6 +103,11 @@ class RunLock:
         except Exception:
             logger.exception("Could not release sender run lock at %s", self.path)
 
+    @property
+    def token(self) -> str | None:
+        """Return the unique ownership token of this acquired RunLock instance, if held."""
+        return self._token
+
     def read_metadata(self) -> dict[str, Any]:
         """Read serialized metadata from the run lock file."""
         return self._read_metadata()
@@ -229,6 +234,11 @@ class DaemonLock:
         self._hostname = socket.gethostname() if hostname is None else hostname
         self._process_is_daemon = process_is_daemon or is_daemon_process_alive
         self._token: str | None = None
+
+    @property
+    def token(self) -> str | None:
+        """Return the unique ownership token of this acquired DaemonLock instance, if held."""
+        return self._token
 
     def read_metadata(self) -> dict[str, Any]:
         """Read serialized metadata from lock file."""

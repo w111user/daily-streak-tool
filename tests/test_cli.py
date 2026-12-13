@@ -104,6 +104,81 @@ class CliTests(unittest.TestCase):
         self.assertEqual(forced_exit, EXIT_OK)
         self.assertEqual(sender.force_values, [False, True])
 
+    def test_send_passes_override_unresolved_flag(self) -> None:
+        class OverrideAwareSender:
+            def __init__(self) -> None:
+                self.calls: list[tuple[bool, bool]] = []
+
+            async def send_daily_links(
+                self, *, force: bool = False, override_unresolved: bool = False
+            ) -> RunSummary:
+                self.calls.append((force, override_unresolved))
+                return RunSummary().finish()
+
+        with TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            config_path = root / "config.json"
+            save_config(make_test_config(root / "data"), config_path)
+            sender = OverrideAwareSender()
+
+            run_cli(
+                ["--config", str(config_path), "send", "--override-unresolved"],
+                stdout=StringIO(),
+                stderr=StringIO(),
+                sender_factory=lambda _: sender,
+            )
+            run_cli(
+                ["--config", str(config_path), "send", "--force", "--override-unresolved"],
+                stdout=StringIO(),
+                stderr=StringIO(),
+                sender_factory=lambda _: sender,
+            )
+
+        self.assertEqual(sender.calls, [(False, True), (True, True)])
+
+    def test_observer_live_test_cli_validation(self) -> None:
+        with TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            config_path = root / "config.json"
+            cfg = make_test_config(root / "data")
+            cfg["recipients"] = [
+                {"name": "One", "username": "user1"},
+                {"name": "Two", "username": "user2"},
+            ]
+            save_config(cfg, config_path)
+
+            from daily_streak.cli import EXIT_CONFIGURATION
+
+            # 1. Rejects multiple recipients in config when --recipient not given
+            stderr1 = StringIO()
+            code1 = run_cli(
+                ["--config", str(config_path), "send", "--observer-live-test"],
+                stdout=StringIO(),
+                stderr=stderr1,
+            )
+            self.assertEqual(code1, EXIT_CONFIGURATION)
+            self.assertIn("requires exactly one recipient", stderr1.getvalue())
+
+            # 2. Rejects Rust engine when observer-live-test is requested
+            stderr2 = StringIO()
+            code2 = run_cli(
+                ["--config", str(config_path), "--engine", "rust", "send", "--observer-live-test", "--recipient", "user1", "--video", "https://vt.tiktok.com/ZSgMXHJB2/"],
+                stdout=StringIO(),
+                stderr=stderr2,
+            )
+            self.assertEqual(code2, EXIT_CONFIGURATION)
+            self.assertIn("strictly requires Playwright engine", stderr2.getvalue())
+
+            # 3. Rejects historical unresolved recipient khoa_memezlol
+            stderr3 = StringIO()
+            code3 = run_cli(
+                ["--config", str(config_path), "send", "--observer-live-test", "--recipient", "khoa_memezlol", "--video", "https://vt.tiktok.com/ZSgMXHJB2/"],
+                stdout=StringIO(),
+                stderr=stderr3,
+            )
+            self.assertEqual(code3, EXIT_CONFIGURATION)
+            self.assertIn("strictly excluded", stderr3.getvalue())
+
     def test_send_returns_failure_exit_code_for_failed_recipient(self) -> None:
         summary = RunSummary(
             results=[
@@ -306,3 +381,10 @@ class CliTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(result.stdout.strip(), "False False")
+
+    def test_cli_version_flag(self) -> None:
+        stdout = StringIO()
+        with self.assertRaises(SystemExit) as cm:
+            run_cli(["--version"], stdout=stdout, stderr=StringIO())
+        self.assertEqual(cm.exception.code, 0)
+        self.assertIn("2.4.0rc1", stdout.getvalue())

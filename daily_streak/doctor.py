@@ -14,6 +14,11 @@ from typing import Any, Mapping
 
 from daily_streak.browser import discover_browser_executable, get_user_data_dir
 from daily_streak.config import load_config
+from daily_streak.delivery_engine import (
+    EngineMode,
+    get_engine_capability,
+    resolve_engine_mode,
+)
 from daily_streak.paths import get_data_dir
 from daily_streak.schedule import schedule_from_config
 
@@ -64,7 +69,12 @@ class DoctorReport:
         }
 
 
-def collect_doctor_report(config_path: str | Path) -> tuple[DoctorReport, dict[str, Any] | None]:
+def collect_doctor_report(
+    config_path: str | Path,
+    *,
+    cli_override: str | None = None,
+    check_browser: bool | None = None,
+) -> tuple[DoctorReport, dict[str, Any] | None]:
     """Inspect local configuration without starting a browser or sending data."""
 
     report = DoctorReport()
@@ -107,6 +117,21 @@ def collect_doctor_report(config_path: str | Path) -> tuple[DoctorReport, dict[s
     video_status = CheckStatus.PASS if videos else CheckStatus.WARN
     report.add("videos", video_status, f"{len(videos)} configured")
 
+    from daily_streak.videos import ContentType, extract_content_item_from_url
+    photo_posts = [v for v in videos if extract_content_item_from_url(v)[1] == ContentType.PHOTO_UNSUPPORTED or "/photo/" in v]
+    if photo_posts:
+        report.add(
+            "video_content_compatibility",
+            CheckStatus.WARN,
+            f"{len(photo_posts)} photo carousel URL(s) detected in videos list (unsupported for Video Card delivery): {photo_posts}",
+        )
+    else:
+        report.add(
+            "video_content_compatibility",
+            CheckStatus.PASS,
+            "All configured direct video URLs match standard video format",
+        )
+
     data_dir = get_data_dir(config)
     try:
         probe_directory = _nearest_existing_directory(data_dir)
@@ -123,8 +148,75 @@ def collect_doctor_report(config_path: str | Path) -> tuple[DoctorReport, dict[s
         report.add("data_dir", CheckStatus.PASS, message)
 
     _add_cookie_check(report, config)
-    _add_browser_checks(report, config)
+    _add_session_context_check(report, config, cli_override=cli_override)
+    _add_engine_checks(report, config, cli_override=cli_override)
+
+    engine_mode = resolve_engine_mode(config, cli_override=cli_override)
+    should_check_browser = (
+        check_browser
+        if check_browser is not None
+        else (engine_mode == EngineMode.PLAYWRIGHT.value)
+    )
+    if should_check_browser:
+        _add_browser_checks(report, config)
     return report, config
+
+
+def _add_engine_checks(
+    report: DoctorReport,
+    config: Mapping[str, Any],
+    cli_override: str | None = None,
+) -> None:
+    try:
+        from daily_streak.delivery_engine import resolve_engine
+
+        resolution = resolve_engine(config, cli_override=cli_override)
+        engine_mode = resolution.mode
+        cap = get_engine_capability(engine_mode)
+    except Exception as exc:
+        report.add("engine", CheckStatus.FAIL, f"Invalid engine configuration: {exc}")
+        return
+
+    source_desc = f" (source: {resolution.source})" if resolution.source != "default" else ""
+    report.add(
+        "engine",
+        CheckStatus.PASS,
+        f"Delivery engine: {engine_mode} ({cap.display_name}){source_desc}",
+    )
+
+    if engine_mode == EngineMode.RUST_WSS.value or engine_mode == EngineMode.RUST_WSS:
+        from daily_streak.rust_adapter import find_rust_engine_binary
+
+        custom_bin = (
+            config.get("rust", {}).get("binary_path")
+            if isinstance(config.get("rust"), Mapping)
+            else None
+        )
+        binary_path = find_rust_engine_binary(custom_bin)
+        if binary_path and binary_path.is_file():
+            if os.access(binary_path, os.X_OK):
+                report.add(
+                    "rust_engine",
+                    CheckStatus.PASS,
+                    f"Rust engine binary found and executable: {binary_path}",
+                )
+            else:
+                report.add(
+                    "rust_engine",
+                    CheckStatus.FAIL,
+                    f"Rust engine binary found but lacks execute permission: {binary_path}",
+                )
+        else:
+            report.add(
+                "rust_engine",
+                CheckStatus.WARN,
+                "Rust engine binary not found. Set DAILY_STREAK_ENGINE_BIN or place daily-streak-engine in staging/system path.",
+            )
+        report.add(
+            "browser_isolation",
+            CheckStatus.PASS,
+            "Rust WSS mode active: Chromium browser startup is disabled and isolated.",
+        )
 
 
 def _add_cookie_check(report: DoctorReport, config: Mapping[str, Any]) -> None:
@@ -139,7 +231,57 @@ def _add_cookie_check(report: DoctorReport, config: Mapping[str, Any]) -> None:
     except Exception as exc:
         report.add("cookies", CheckStatus.FAIL, f"Cookie file is not parseable: {exc}")
         return
-    report.add("cookies", CheckStatus.PASS, f"Cookie export is parseable: {cookie_path}")
+
+    names = {c.get("name") for c in value if isinstance(c, dict)}
+    has_session = "sessionid" in names or "sessionid_ss" in names
+    has_ttwid = "ttwid" in names
+    if has_session and has_ttwid:
+        report.add(
+            "cookies",
+            CheckStatus.PASS,
+            f"Cookie export is parseable with valid session context (sessionid, ttwid): {cookie_path}",
+        )
+    elif has_session:
+        report.add("cookies", CheckStatus.PASS, f"Cookie export is parseable with sessionid: {cookie_path}")
+    else:
+        report.add("cookies", CheckStatus.WARN, f"Cookie export is parseable but missing sessionid: {cookie_path}")
+
+
+def _add_session_context_check(
+    report: DoctorReport,
+    config: Mapping[str, Any],
+    cli_override: str | None = None,
+) -> None:
+    from daily_streak.session_context import mask_device_id, resolve_session_context
+
+    cookie_path = Path(str(config.get("cookie_file", "cookies.json")))
+    engine_mode = resolve_engine_mode(config, cli_override=cli_override)
+    res = resolve_session_context(
+        cookie_path,
+        explicit_device_id=config.get("device_id"),
+        config=config,
+        allow_legacy_env=True,
+    )
+    if res.is_valid:
+        report.add(
+            "session_context",
+            CheckStatus.PASS,
+            f"Device ID resolved from {res.source}: {mask_device_id(res.device_id)}",
+        )
+    else:
+        if engine_mode in (EngineMode.RUST_WSS.value, EngineMode.RUST_WSS, "rust"):
+            report.add(
+                "session_context",
+                CheckStatus.FAIL,
+                f"Missing required device_id for {engine_mode} engine. "
+                "Run 'streak session recover-device' to discover and persist it.",
+            )
+        else:
+            report.add(
+                "session_context",
+                CheckStatus.WARN,
+                "Device ID not resolved (optional for Playwright browser automation).",
+            )
 
 
 def _nearest_existing_directory(path: Path) -> Path:

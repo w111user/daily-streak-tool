@@ -101,11 +101,17 @@ def format_batch_completion_message(summary: Any) -> str:
     success = getattr(summary, "success_count", 0)
     failed = getattr(summary, "failed_count", 0)
     unconfirmed = getattr(summary, "unconfirmed_count", 0)
+    ack_unconfirmed = getattr(summary, "acknowledged_unconfirmed_count", 0)
     skipped = getattr(summary, "skipped_count", 0)
+    unconfirmed_text = (
+        f"{unconfirmed} ({ack_unconfirmed} acknowledged)"
+        if ack_unconfirmed
+        else f"{unconfirmed}"
+    )
     return (
         "Daily Streak Tool \u2014 batch completed\n"
         f"Success: {success}\n"
         f"Failed: {failed}\n"
-        f"Unconfirmed: {unconfirmed}\n"
+        f"Unconfirmed: {unconfirmed_text}\n"
         f"Skipped: {skipped}"
     )

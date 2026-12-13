@@ -15,6 +15,11 @@ from daily_streak.browser import (
     get_probe_timeout_ms,
     launch_browser_session,
 )
+from daily_streak.delivery_engine import (
+    EngineMode,
+    UnsupportedCapabilityError,
+    resolve_engine_mode,
+)
 
 
 ResultType = TypeVar("ResultType")
@@ -58,6 +63,14 @@ async def scan_recipients(
     final result for the current scan implementation.
     """
 
+    engine_mode = resolve_engine_mode(config)
+    if engine_mode == EngineMode.RUST_WSS.value:
+        raise UnsupportedCapabilityError(
+            "Recipient scanning requires Playwright browser automation. "
+            "Native conversation scanning is not yet available under rust_wss (planned for Phase 2E.5). "
+            "Switch engine to 'playwright' (press 'e') if you need to scan conversations."
+        )
+
     del on_progress
     from daily_streak.recipients import RecipientService
 
@@ -85,6 +98,14 @@ async def resolve_recipients(
 
     if not recipients:
         raise NoRecipientsSelectedError("Select at least one recipient before resolving usernames.")
+
+    engine_mode = resolve_engine_mode(config)
+    if engine_mode == EngineMode.RUST_WSS.value:
+        raise UnsupportedCapabilityError(
+            "DOM-based recipient resolution requires Playwright browser automation. "
+            "Native recipient resolution via Rust IPC is scheduled for Phase 2E.3. "
+            "Switch engine to 'playwright' (press 'e') if you need to resolve nicknames via browser DOM."
+        )
 
     from daily_streak.recipients import RecipientService
 

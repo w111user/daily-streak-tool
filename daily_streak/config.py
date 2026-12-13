@@ -15,6 +15,9 @@ DEFAULT_CONFIG_PATH = Path("config.json")
 # These defaults intentionally match the legacy UI's behavior.  The values are
 # returned through ``default_config`` so nested dictionaries are never shared.
 DEFAULT_CONFIG: dict[str, Any] = {
+    "engine": {
+        "mode": "playwright",
+    },
     "schedule": {
         "time": "00:00",
         "timezone": "Asia/Ho_Chi_Minh",
@@ -98,3 +101,15 @@ def save_config(config: Mapping[str, Any], path: str | Path = DEFAULT_CONFIG_PAT
     except Exception:
         temporary_path.unlink(missing_ok=True)
         raise
+
+
+# Re-exports for convenient configuration access
+from daily_streak.delivery_engine import (
+    ENGINE_ALIASES,
+    ENGINE_CAPABILITIES,
+    EngineCapability,
+    EngineMode,
+    get_engine_capability,
+    resolve_engine_mode,
+    set_engine_mode,
+)

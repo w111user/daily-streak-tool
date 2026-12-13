@@ -495,12 +495,15 @@ def get_browser_launch_config(
 async def low_memory_resource_filter(route: Any) -> None:
     """Block only media-heavy resource classes during an opt-in low-memory run."""
 
-    request = route.request
-    resource_type = str(getattr(request, "resource_type", "")).casefold()
-    if resource_type in LOW_MEMORY_BLOCKED_RESOURCE_TYPES:
-        await route.abort()
-        return
-    await route.continue_()
+    try:
+        request = getattr(route, "request", None)
+        resource_type = str(getattr(request, "resource_type", "")).casefold()
+        if resource_type in LOW_MEMORY_BLOCKED_RESOURCE_TYPES:
+            await route.abort()
+            return
+        await route.continue_()
+    except Exception:
+        pass
 
 
 async def install_low_memory_resource_filter(context: Any) -> None:
