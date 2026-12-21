@@ -2100,6 +2100,26 @@ class TelegramControllerV2Tests(unittest.TestCase):
                     return {"status": "VERIFIED", "server_message_id": "8811223344", "detail": "ok"}
                 return {}
 
+            async def wait_for_ipc_event(
+                event: threading.Event,
+                task: asyncio.Task[Any],
+                label: str,
+                timeout: float = 5.0,
+            ) -> None:
+                deadline = asyncio.get_running_loop().time() + timeout
+                while not event.is_set():
+                    if task.done():
+                        exc = task.exception() if not task.cancelled() else None
+                        raise AssertionError(
+                            f"Worker task exited before entering {label} IPC"
+                            + (f": {exc!r}" if exc is not None else " (completed without calling send_message)")
+                        )
+                    if asyncio.get_running_loop().time() >= deadline:
+                        raise AssertionError(f"Timed out after {timeout:.1f}s waiting for worker to enter {label} IPC")
+                    await asyncio.sleep(0.005)
+
+            created_clients: list[Any] = []
+
             def make_adapter(c: Mapping[str, Any], **kw: Any) -> RustTikTokAdapter:
                 ad = RustTikTokAdapter(c, config_path=cfg_path)
                 ad.video_pool = MagicMock()
@@ -2107,6 +2127,7 @@ class TelegramControllerV2Tests(unittest.TestCase):
                 ad.session_resolution = MagicMock(is_authenticated=True, error=None, device_id="72918273645123456")
                 mock_client = MagicMock()
                 mock_client.send_command.side_effect = blocking_send_command
+                created_clients.append(mock_client)
                 ad._get_engine_client = MagicMock(return_value=mock_client)
                 return ad
 
@@ -2118,33 +2139,47 @@ class TelegramControllerV2Tests(unittest.TestCase):
             )
 
             async def run_cancel_scenario() -> None:
-                with patch("telegram.Bot") as mock_bot_cls:
-                    mock_bot = MagicMock()
-                    mock_bot.send_message = AsyncMock()
-                    mock_bot_cls.return_value = mock_bot
+                send_task: asyncio.Task[Any] | None = None
+                try:
+                    with patch("telegram.Bot") as mock_bot_cls:
+                        mock_bot = MagicMock()
+                        mock_bot.send_message = AsyncMock()
+                        mock_bot_cls.return_value = mock_bot
 
-                    send_task = asyncio.create_task(controller._execute_manual_send("123456789"))
+                        send_task = asyncio.create_task(controller._execute_manual_send("123456789"))
 
-                    # Wait asynchronously (proving event loop ticks!) until worker thread enters blocking IPC
-                    while not ipc_entered_alice.is_set():
-                        await asyncio.sleep(0.005)
+                        # Wait with a hard deadline (proving event loop ticks!) until worker thread enters blocking IPC
+                        await wait_for_ipc_event(ipc_entered_alice, send_task, "alice")
 
-                    # Sender lock and RunLock are both held while Alice IPC is blocked
-                    self.assertTrue(controller._sender_lock.locked())
-                    self.assertTrue(RunLock(data_dir).is_active())
+                        # Sender lock and RunLock are both held while Alice IPC is blocked
+                        self.assertTrue(controller._sender_lock.locked())
+                        self.assertTrue(RunLock(data_dir).is_active())
 
-                    # Event loop processes /status and /cancel-run WHILE worker thread is blocked in IPC!
-                    status_up = FakeUpdateV2(user_id=1001, text="/status")
-                    await controller.handle_status(status_up, None)
-                    status_up.message.reply_text.assert_called_once()
+                        # Event loop processes /status and /cancel-run WHILE worker thread is blocked in IPC!
+                        status_up = FakeUpdateV2(user_id=1001, text="/status")
+                        await controller.handle_status(status_up, None)
+                        status_up.message.reply_text.assert_called_once()
 
-                    cancel_up = FakeUpdateV2(user_id=1001, text="/cancel-run")
-                    await controller.handle_cancel_run(cancel_up, None)
-                    self.assertIn("Đã gửi yêu cầu hủy", cancel_up.message.reply_text.call_args[0][0])
+                        cancel_up = FakeUpdateV2(user_id=1001, text="/cancel-run")
+                        await controller.handle_cancel_run(cancel_up, None)
+                        self.assertIn("Đã gửi yêu cầu hủy", cancel_up.message.reply_text.call_args[0][0])
 
-                    # Allow in-flight Alice IPC to finish
+                        # Allow in-flight Alice IPC to finish
+                        release_alice_ipc.set()
+                        await asyncio.wait_for(send_task, timeout=5.0)
+                finally:
                     release_alice_ipc.set()
-                    await send_task
+                    if send_task is not None and not send_task.done():
+                        send_task.cancel()
+                        try:
+                            await asyncio.wait_for(send_task, timeout=5.0)
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                    for cl in created_clients:
+                        try:
+                            cl.stop()
+                        except Exception:
+                            pass
 
             asyncio.run(run_cancel_scenario())
             self.assertEqual(sent_targets, ["alice"])  # Bob halted at boundary!
@@ -2178,6 +2213,8 @@ class TelegramControllerV2Tests(unittest.TestCase):
                     return {"status": "UNCONFIRMED", "detail": "WS ACK timeout"}
                 return {}
 
+            created_clients_b: list[Any] = []
+
             def make_adapter_b(c: Mapping[str, Any], **kw: Any) -> RustTikTokAdapter:
                 ad = RustTikTokAdapter(c, config_path=cfg_path)
                 ad.video_pool = MagicMock()
@@ -2185,28 +2222,43 @@ class TelegramControllerV2Tests(unittest.TestCase):
                 ad.session_resolution = MagicMock(is_authenticated=True, error=None, device_id="72918273645123456")
                 mock_client = MagicMock()
                 mock_client.send_command.side_effect = blocking_unconfirmed_ipc
+                created_clients_b.append(mock_client)
                 ad._get_engine_client = MagicMock(return_value=mock_client)
                 return ad
 
             controller.sender_factory = make_adapter_b
 
             async def run_pause_scenario() -> None:
-                with patch("telegram.Bot") as mock_bot_cls:
-                    mock_bot = MagicMock()
-                    mock_bot.send_message = AsyncMock()
-                    mock_bot_cls.return_value = mock_bot
+                send_task: asyncio.Task[Any] | None = None
+                try:
+                    with patch("telegram.Bot") as mock_bot_cls:
+                        mock_bot = MagicMock()
+                        mock_bot.send_message = AsyncMock()
+                        mock_bot_cls.return_value = mock_bot
 
-                    send_task = asyncio.create_task(controller._execute_manual_send("123456789"))
-                    while not ipc_entered_b.is_set():
-                        await asyncio.sleep(0.005)
+                        send_task = asyncio.create_task(controller._execute_manual_send("123456789"))
+                        await wait_for_ipc_event(ipc_entered_b, send_task, "alice (pause scenario)")
 
-                    # Trigger scheduler_pause callback on event loop while Alice is mid-flight
-                    cb_pause = FakeCallbackUpdateV2(user_id=1001, data="scheduler_pause")
-                    await controller.handle_callback(cb_pause, None)
-                    self.assertTrue(PauseStore(data_dir).is_paused())
+                        # Trigger scheduler_pause callback on event loop while Alice is mid-flight
+                        cb_pause = FakeCallbackUpdateV2(user_id=1001, data="scheduler_pause")
+                        await controller.handle_callback(cb_pause, None)
+                        self.assertTrue(PauseStore(data_dir).is_paused())
 
+                        release_b.set()
+                        await asyncio.wait_for(send_task, timeout=5.0)
+                finally:
                     release_b.set()
-                    await send_task
+                    if send_task is not None and not send_task.done():
+                        send_task.cancel()
+                        try:
+                            await asyncio.wait_for(send_task, timeout=5.0)
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                    for cl in created_clients_b:
+                        try:
+                            cl.stop()
+                        except Exception:
+                            pass
 
             asyncio.run(run_pause_scenario())
             self.assertEqual(sent_targets_b, ["alice"])  # Bob halted by pause before dispatch!

@@ -656,6 +656,41 @@ def validate_retry_target(
             None,
         )
 
+    # 4a. Fail closed if unconfirmed resolution store is corrupt or closed unknown for today
+    from daily_streak.unconfirmed_resolution import (
+        UnconfirmedResolutionStore,
+        UnconfirmedStoreError,
+    )
+
+    try:
+        res_store = UnconfirmedResolutionStore(data_dir)
+        sched_tmp = schedule_from_config(config)
+        now_tmp = (now_provider() if now_provider else datetime.now(timezone.utc))
+        local_tmp = (
+            now_tmp.astimezone(sched_tmp.timezone)
+            if now_tmp.tzinfo
+            else now_tmp.replace(tzinfo=timezone.utc).astimezone(sched_tmp.timezone)
+        )
+        if res_store.is_closed_unknown_for_date(
+            recipient_username=current_username,
+            recipient_uid=resolved_uid_str,
+            logical_date=local_tmp.strftime("%Y-%m-%d"),
+            strict=True,
+        ):
+            return (
+                False,
+                f"⛔ *Từ chối thử lại:* Recipient `@{sanitize_telegram_code(current_username)}` đã được đóng thủ công (`MANUALLY_CLOSED_UNKNOWN`) cho chu kỳ `{local_tmp.strftime('%Y-%m-%d')}`.",
+                matched_rec,
+                None,
+            )
+    except UnconfirmedStoreError as exc:
+        return (
+            False,
+            f"⛔ *Từ chối thử lại (Fail-Closed):* Dữ liệu resolution UNCONFIRMED bị lỗi (`{sanitize_telegram_code(exc)}`).",
+            matched_rec,
+            None,
+        )
+
     norm_aliases = {normalize_username(clean_user), normalize_username(current_username)}
     norm_aliases.discard("")
 
@@ -1184,10 +1219,32 @@ class TelegramRouter:
         return "\n".join(lines), keyboard
 
     async def render_videos(self, page: int = 1) -> tuple[str, Any]:
-        """Render paginated video pool listing."""
+        """Render paginated video pool listing with canonical ID and health status."""
+        from daily_streak.video_health import (
+            VideoHealthManager,
+            VideoHealthStoreError,
+            resolve_canonical_video_id,
+        )
+
         videos = configured_videos(self.config)
         if not videos:
             return "🎬 Kho video đang trống. Vui lòng thêm video vào cấu hình.", back_to_main_keyboard()
+
+        health_by_cid: dict[str, dict[str, Any]] = {}
+        health_corrupt = False
+        try:
+            summary = VideoHealthManager(self._get_data_dir(), now_provider=self.now_provider).get_summary(videos)
+            for item in summary.get("videos", []):
+                health_by_cid[str(item.get("canonical_video_id") or "")] = item
+        except VideoHealthStoreError:
+            health_corrupt = True
+
+        icons = {
+            "HEALTHY": "✅",
+            "SUSPECT": "⚠️",
+            "QUARANTINED": "⛔",
+            "RECOVERING": "🔄",
+        }
 
         total_pages = (len(videos) + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE
         cur_page = max(1, min(page, total_pages))
@@ -1195,12 +1252,256 @@ class TelegramRouter:
         page_items = videos[start_idx : start_idx + ITEMS_PER_PAGE]
 
         lines = [f"🎬 *Kho Video TikTok (Trang {cur_page}/{total_pages})*\n"]
+        if health_corrupt:
+            lines.append("⚠️ _Tệp `video-health.json` bị lỗi định dạng (fail-safe: hiển thị UNKNOWN)._\n")
         for idx, v in enumerate(page_items, start=start_idx + 1):
             url = str(v)
-            lines.append(f"{idx}. `{url}`")
+            cid = resolve_canonical_video_id(url)
+            info = health_by_cid.get(cid)
+            if health_corrupt or info is None:
+                badge = "❔ `UNKNOWN`" if health_corrupt else "✅ `HEALTHY`"
+                lines.append(f"{idx}. {badge} — `{url}`")
+            else:
+                st = str(info.get("state", "HEALTHY"))
+                icon = icons.get(st, "•")
+                last_ok = info.get("last_success_at") or "chưa có"
+                last_err = info.get("last_failure_at") or "không"
+                lines.append(
+                    f"{idx}. {icon} `{st}` (ID: `{sanitize_telegram_code(cid)}`)\n"
+                    f"   `{url}`\n"
+                    f"   Thành công cuối: `{sanitize_telegram_code(last_ok)}` | Lỗi cuối: `{sanitize_telegram_code(last_err)}`"
+                )
 
         keyboard = pagination_keyboard(cur_page, total_pages, "videos")
         return "\n".join(lines), keyboard
+
+    async def render_video_health(self, role: Role = Role.VIEWER) -> tuple[str, Any]:
+        """Render /video-health summary with optional Owner-only reset buttons."""
+        from daily_streak.telegram.keyboards import video_health_keyboard
+        from daily_streak.video_health import VideoHealthManager, VideoHealthStoreError
+
+        videos = configured_videos(self.config)
+        try:
+            summary = VideoHealthManager(self._get_data_dir(), now_provider=self.now_provider).get_summary(videos)
+        except VideoHealthStoreError as exc:
+            return (
+                "⛔ *Lỗi đọc trạng thái Video Health (fail-safe)*\n\n"
+                f"`{sanitize_telegram_code(exc)}`",
+                back_to_main_keyboard(),
+            )
+
+        counts = summary["counts"]
+        lines = [
+            "🩺 *Tổng quan Sức khỏe Video (Video Health Monitor)*\n",
+            f"• *Tổng video (canonical):* `{summary['total']}`",
+            f"• ✅ *HEALTHY:* `{counts.get('HEALTHY', 0)}`",
+            f"• ⚠️ *SUSPECT:* `{counts.get('SUSPECT', 0)}`",
+            f"• ⛔ *QUARANTINED:* `{counts.get('QUARANTINED', 0)}`",
+            f"• 🔄 *RECOVERING:* `{counts.get('RECOVERING', 0)}`",
+        ]
+
+        resettable_ids: list[str] = []
+        items = summary.get("videos", [])
+        if items:
+            lines.append("\n*Chi tiết:*")
+            for item in items:
+                st = str(item.get("state", "HEALTHY"))
+                cid = str(item.get("canonical_video_id", ""))
+                if st in ("SUSPECT", "QUARANTINED", "RECOVERING") and cid:
+                    resettable_ids.append(cid)
+                reason = item.get("quarantine_reason") or item.get("last_error_fingerprint") or "-"
+                lines.append(
+                    f"• `{sanitize_telegram_code(cid)}` — `{st}` (ok={item.get('verified_successes', 0)}, err={item.get('consecutive_video_errors', 0)}, note=`{sanitize_telegram_code(str(reason)[:60])}`)"
+                )
+
+        recent = summary.get("recent_events", [])[-5:]
+        if recent:
+            lines.append("\n*Chuyển đổi gần nhất:*")
+            for ev in reversed(recent):
+                lines.append(
+                    f"• `{sanitize_telegram_code(str(ev.get('timestamp', ''))[:19])}` `{sanitize_telegram_code(ev.get('canonical_video_id', ''))}`: "
+                    f"`{ev.get('from_state')}` → `{ev.get('to_state')}` (`{sanitize_telegram_code(ev.get('event_type', ''))}`)"
+                )
+
+        markup = video_health_keyboard(resettable_ids, can_reset=(role >= Role.OWNER and bool(resettable_ids)))
+        return "\n".join(lines), markup
+
+    async def render_unconfirmed_list(self, page: int = 1, page_size: int = 5) -> tuple[str, Any]:
+        """Render paginated list of active UNCONFIRMED delivery holds."""
+        from daily_streak.telegram.keyboards import unconfirmed_list_keyboard
+        from daily_streak.unconfirmed_resolution import (
+            UnconfirmedStoreError,
+            list_active_unconfirmed,
+        )
+
+        try:
+            active = list_active_unconfirmed(self._get_data_dir(), strict=True)
+        except UnconfirmedStoreError as exc:
+            return (
+                "⛔ *Lỗi đọc trạng thái UNCONFIRMED (Fail-Closed)*\n\n"
+                f"`{sanitize_telegram_code(exc)}`",
+                back_to_main_keyboard(),
+            )
+
+        if not active:
+            return (
+                "✅ *Danh sách UNCONFIRMED*\n\n"
+                "Không có delivery hold `UNCONFIRMED` nào đang mở.\n"
+                "_(Lưu ý: `confirmed_not_sent` được theo dõi riêng trong `/failed`.)_",
+                back_to_main_keyboard(),
+            )
+
+        total = len(active)
+        total_pages = max(1, (total + page_size - 1) // page_size)
+        cur_page = max(1, min(int(page), total_pages))
+        start = (cur_page - 1) * page_size
+        slice_items = active[start : start + page_size]
+
+        lines = [
+            f"⚠️ *Danh sách UNCONFIRMED (Trang {cur_page}/{total_pages} — Tổng: {total})*",
+            "_Trạng thái `UNCONFIRMED` là chưa rõ kết quả gửi (KHÁC `confirmed_not_sent`). Không tự động retry._\n",
+        ]
+        for idx, att in enumerate(slice_items, start=start + 1):
+            aid = sanitize_telegram_code(str(getattr(att, "attempt_id", "")))
+            uname = sanitize_telegram_code(str(getattr(att, "recipient_username", "") or "unknown"))
+            uid = sanitize_telegram_code(str(getattr(att, "recipient_uid", "") or "N/A"))
+            ts = sanitize_telegram_code(str(getattr(att, "finished_at", None) or getattr(att, "started_at", "") or "N/A")[:19])
+            cls_name = sanitize_telegram_code(str(getattr(att, "error_classification", None) or "UNCLASSIFIED"))
+            err = sanitize_telegram_code(str(getattr(att, "error_message", None) or getattr(att, "status", "UNCONFIRMED"))[:80])
+            lines.append(
+                f"{idx}. `@{uname}` (UID: `{uid}`)\n"
+                f"   • Attempt: `{aid}`\n"
+                f"   • Thời gian: `{ts}` | Loại: `{cls_name}`\n"
+                f"   • Lý do: `{err}`"
+            )
+        lines.append("\nXem chi tiết: `/unconfirmed <attempt_id>` | Thống kê: `/unconfirmed stats`")
+        return "\n".join(lines), unconfirmed_list_keyboard(cur_page, total_pages)
+
+    async def render_unconfirmed_detail(
+        self,
+        attempt_id: str,
+        *,
+        reconciliation_note: str | None = None,
+    ) -> tuple[str, Any]:
+        """Render detailed information for one UNCONFIRMED attempt."""
+        from daily_streak.live_observer import AttemptStore
+        from daily_streak.unconfirmed_resolution import (
+            UnconfirmedResolutionStore,
+            UnconfirmedStoreError,
+            is_attempt_unconfirmed,
+        )
+
+        clean_id = str(attempt_id or "").strip()
+        if not clean_id:
+            return "❌ Thiếu `attempt_id`.", back_to_main_keyboard()
+
+        data_dir = self._get_data_dir()
+        att = AttemptStore(data_dir).load(clean_id)
+        if att is None:
+            return f"❌ Không tìm thấy attempt `{sanitize_telegram_code(clean_id)}`.", back_to_main_keyboard()
+
+        try:
+            rec = UnconfirmedResolutionStore(data_dir).get(clean_id, strict=True)
+        except UnconfirmedStoreError as exc:
+            return (
+                "⛔ *Lỗi đọc trạng thái resolution (Fail-Closed)*\n"
+                f"`{sanitize_telegram_code(exc)}`",
+                back_to_main_keyboard(),
+            )
+
+        status_label = "UNCONFIRMED" if is_attempt_unconfirmed(att) else str(getattr(att, "status", "UNKNOWN")).upper()
+        disp_label = rec.disposition.value if rec else "ACTIVE_HOLD"
+        recon_text = reconciliation_note or (rec.reconciliation_evidence if rec and rec.reconciliation_evidence else "Chưa có bằng chứng đối soát DM trực tiếp.")
+        lines = [
+            f"🔎 *Chi tiết Attempt `{sanitize_telegram_code(clean_id)}`*\n",
+            f"• *Trạng thái gốc (bất biến):* `{sanitize_telegram_code(status_label)}`",
+            f"• *Disposition hiện tại:* `{sanitize_telegram_code(disp_label)}`",
+            f"• *Recipient:* `@{sanitize_telegram_code(str(att.recipient_username or 'unknown'))}`",
+            f"• *Stable UID:* `{sanitize_telegram_code(str(att.recipient_uid or 'N/A'))}`",
+            f"• *Video ID:* `{sanitize_telegram_code(str(att.canonical_video_id or 'N/A'))}`",
+            f"• *Thời gian:* `{sanitize_telegram_code(str(att.finished_at or att.started_at or 'N/A'))}`",
+            f"• *Phân loại lỗi:* `{sanitize_telegram_code(str(att.error_classification or 'UNCLASSIFIED'))}`",
+            f"• *Ghi chú:* `{sanitize_telegram_code(str(att.error_message or '-')[:120])}`",
+            f"• *Đối soát DM:* `{sanitize_telegram_code(str(recon_text)[:120])}`",
+        ]
+        if rec and rec.new_attempt_id:
+            lines.append(f"• *Attempt retry liên kết:* `{sanitize_telegram_code(rec.new_attempt_id)}`")
+        if rec and rec.retry_auth_consumed:
+            lines.append("• *Quyền retry 1 lần:* `ĐÃ SỬ DỤNG` (không cho phép retry tự động)")
+        lines.append("\n_Lưu ý: Không tìm thấy tin nhắn trong lịch sử DM KHÔNG chứng minh chưa gửi._")
+        return "\n".join(lines), back_to_main_keyboard()
+
+    async def render_unconfirmed_stats(self) -> tuple[str, Any]:
+        """Render aggregated UNCONFIRMED statistics by error classification and age."""
+        from daily_streak.unconfirmed_resolution import (
+            UnconfirmedStoreError,
+            compute_unconfirmed_stats,
+            list_active_unconfirmed,
+        )
+
+        try:
+            active = list_active_unconfirmed(self._get_data_dir(), strict=True)
+        except UnconfirmedStoreError as exc:
+            return (
+                "⛔ *Lỗi đọc trạng thái UNCONFIRMED (Fail-Closed)*\n\n"
+                f"`{sanitize_telegram_code(exc)}`",
+                back_to_main_keyboard(),
+            )
+
+        stats = compute_unconfirmed_stats(active, now=self.now_provider())
+        lines = [
+            "📊 *Thống kê UNCONFIRMED*\n",
+            f"• *Tổng hold đang hoạt động:* `{stats['total']}`",
+            "\n*Theo phân loại lỗi:*",
+        ]
+        if stats["by_classification"]:
+            for cls_name, count in stats["by_classification"].items():
+                lines.append(f"• `{sanitize_telegram_code(cls_name)}`: `{count}`")
+        else:
+            lines.append("• Không có.")
+        age = stats["by_age"]
+        lines.extend([
+            "\n*Theo tuổi:*",
+            f"• `< 24h`: `{age['<24h']}`",
+            f"• `24h – 72h`: `{age['24h-72h']}`",
+            f"• `> 72h`: `{age['>72h']}`",
+            f"• `Không rõ`: `{age['unknown']}`",
+        ])
+        return "\n".join(lines), back_to_main_keyboard()
+
+    async def render_unconfirmed_resolve(self, attempt_id: str) -> tuple[str, Any]:
+        """Render Owner-only resolution panel for one UNCONFIRMED attempt."""
+        from daily_streak.telegram.keyboards import unconfirmed_resolve_keyboard
+        from daily_streak.unconfirmed_resolution import (
+            RESOLVED_DISPOSITIONS,
+            UnconfirmedResolutionStore,
+            UnconfirmedStoreError,
+        )
+        from daily_streak.live_observer import AttemptStore
+
+        clean_id = str(attempt_id or "").strip()
+        text, _ = await self.render_unconfirmed_detail(clean_id)
+        data_dir = self._get_data_dir()
+        att = AttemptStore(data_dir).load(clean_id)
+        if att is None:
+            return text, back_to_main_keyboard()
+        try:
+            rec = UnconfirmedResolutionStore(data_dir).get(clean_id, strict=True)
+        except UnconfirmedStoreError as exc:
+            return (
+                "⛔ *Lỗi đọc trạng thái resolution (Fail-Closed)*\n"
+                f"`{sanitize_telegram_code(exc)}`",
+                back_to_main_keyboard(),
+            )
+        if rec is not None and rec.disposition in RESOLVED_DISPOSITIONS:
+            return (
+                f"{text}\n\nℹ️ Attempt này đã được xử lý (`{rec.disposition.value}`).",
+                back_to_main_keyboard(),
+            )
+        return (
+            f"{text}\n\n*Chọn hành động xử lý (Chỉ dành cho Owner):*",
+            unconfirmed_resolve_keyboard(clean_id),
+        )
 
     async def render_failed(self) -> tuple[str, Any]:
         """Render grouped failed deliveries inspection with authoritative state filtering."""
@@ -1516,7 +1817,9 @@ class TelegramRouter:
             "• `/history` — Xem lịch sử các lượt gửi gần nhất",
             "• `/last` — Kết quả lượt gửi gần nhất",
             "• `/recipients` — Xem danh sách tài khoản nhận",
-            "• `/videos` — Danh sách video trong kho",
+            "• `/videos` — Danh sách video trong kho & trạng thái sức khỏe",
+            "• `/video-health` — Tổng quan sức khỏe video & lịch sử chuyển đổi",
+            "• `/unconfirmed` — Danh sách hold UNCONFIRMED (`stats`, `<attempt_id>`)",
             "• `/failed` — Xem danh sách các recipient bị lỗi",
             "• `/streaks` — Xem trạng thái streak TikTok đã lưu",
             "• `/next` — Lịch gửi tự động kế tiếp",
@@ -1543,6 +1846,7 @@ class TelegramRouter:
                 "• `/owners` — Xem danh sách Owner đã cấu hình",
                 "• `/add-owner <user_id>` — Thêm Owner mới (xác nhận 2 bước)",
                 "• `/remove-owner <user_id>` — Gỡ Owner (bảo vệ Owner cuối cùng)",
+                "• `/unconfirmed resolve <attempt_id>` — Xử lý hold UNCONFIRMED (Reconcile / Đóng / Retry 1 lần)",
                 "• `/stop` — Tắt `daily-streak.timer`",
                 "• `/backup` — Tạo bản sao lưu cấu hình & dữ liệu",
             ])

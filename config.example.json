@@ -37,6 +37,13 @@
   "videos": [
     "https://www.tiktok.com/@example/video/1234567890123456789"
   ],
+  "video_health": {
+    "enabled": true,
+    "cooldown_hours": 6.0,
+    "quarantine_threshold": 2,
+    "max_same_recipient_fallbacks": 1,
+    "preflight_enabled": false
+  },
   "telegram": {
     "enabled": false,
     "bot_token": "PASTE_BOT_TOKEN_HERE",

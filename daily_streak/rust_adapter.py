@@ -44,6 +44,15 @@ from daily_streak.sender import (
     show_cookie_warning_if_ui_running,
 )
 from daily_streak.state import DailyState, DailyStateStore, PauseStore, normalize_username
+from daily_streak.video_health import (
+    DEFAULT_COOLDOWN_HOURS,
+    DEFAULT_QUARANTINE_THRESHOLD,
+    VideoHealthManager,
+    VideoHealthStoreError,
+    classify_delivery_error,
+    preflight_videos,
+    resolve_canonical_video_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -133,18 +142,29 @@ class RustEngineClient:
             pass
 
     def stop(self) -> None:
-        if self._process is None:
+        proc = self._process
+        if proc is None:
             return
         try:
-            if self._process.poll() is None:
+            if proc.poll() is None:
                 self.send_command("shutdown")
-                self._process.wait(timeout=2.0)
+                proc.wait(timeout=2.0)
         except Exception:
             try:
-                self._process.kill()
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=1.0)
             except Exception:
                 pass
         finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
             self._process = None
 
     def send_command(self, cmd: str, **kwargs: Any) -> dict[str, Any]:
@@ -652,6 +672,41 @@ class RustTikTokAdapter:
                 selected_engine=self.engine_id,
             )
 
+        # 1b. Same-day MANUALLY_CLOSED_UNKNOWN guard: prevents accidental same-cycle duplicate resend
+        if not override_unresolved:
+            from daily_streak.unconfirmed_resolution import (
+                UnconfirmedResolutionStore,
+                UnconfirmedStoreError,
+            )
+
+            try:
+                raw_uid = recipient.get("uid") or recipient.get("recipient_uid") or recipient.get("user_id")
+                closed_today = UnconfirmedResolutionStore(self.data_dir).is_closed_unknown_for_date(
+                    recipient_username=username,
+                    recipient_uid=str(raw_uid).strip() if raw_uid is not None else None,
+                    logical_date=daily_state.date,
+                    strict=True,
+                )
+            except UnconfirmedStoreError as exc:
+                logger.error("Corrupt unconfirmed resolution store (fail-closed): %s", exc)
+                raise HistoryReadError(f"Cannot verify unconfirmed resolution state: {exc}") from exc
+            if closed_today:
+                recipient_name = str(recipient.get("name") or "recipient")
+                return RecipientResult(
+                    recipient_name=recipient_name,
+                    username=username,
+                    selected_video=None,
+                    status=RecipientStatus.SKIPPED,
+                    delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT,
+                    attempts=0,
+                    error_message=(
+                        f"Manually closed (unknown) for cycle {daily_state.date}; "
+                        "no same-day duplicate send permitted."
+                    ),
+                    elapsed_seconds=0.0,
+                    selected_engine=self.engine_id,
+                )
+
         # 2. Unresolved prior submission guard: ordinary force DOES NOT bypass this!
         # Requires explicit override_unresolved=True.
         # Cross-day protection: checks all history records across logical dates and AttemptStore.
@@ -794,6 +849,7 @@ class RustTikTokAdapter:
         cancellation_token: Any | None = None,
         expected_recipient_uid: str | int | None = None,
         retry_mode: bool = False,
+        linked_attempt_id: str | None = None,
     ) -> RunSummary:
         """Execute daily streak links dispatch off the asyncio event loop via worker thread."""
         return await asyncio.to_thread(
@@ -804,7 +860,33 @@ class RustTikTokAdapter:
             cancellation_token=cancellation_token,
             expected_recipient_uid=expected_recipient_uid,
             retry_mode=retry_mode,
+            linked_attempt_id=linked_attempt_id,
         )
+
+    def _resolve_candidate_videos(self) -> tuple[list[str], bool]:
+        """Return (candidate_urls, is_enumerable) supporting VideoPool and random_video()-only pools."""
+        pool = getattr(self, "video_pool", None)
+        if pool is None:
+            raise ValueError("Video pool is unavailable.")
+
+        raw_videos = getattr(pool, "videos", None)
+        if isinstance(raw_videos, (list, tuple)):
+            cleaned = [
+                v.strip()
+                for v in raw_videos
+                if isinstance(v, str) and v.strip()
+            ]
+            if not cleaned:
+                raise ValueError("No videos configured. Add links to the 'videos' list in config.json.")
+            return cleaned, True
+
+        random_fn = getattr(pool, "random_video", None)
+        if not callable(random_fn):
+            raise ValueError("Video pool is unavailable.")
+        picked = random_fn()
+        if not isinstance(picked, str) or not picked.strip():
+            raise ValueError("Video pool returned no valid video URL.")
+        return [picked.strip()], False
 
     def _reload_fresh_config_under_lock(self) -> dict[str, Any]:
         """Reload configuration under RunLock so concurrent config/UID edits are observed."""
@@ -836,6 +918,7 @@ class RustTikTokAdapter:
         cancellation_token: Any | None = None,
         expected_recipient_uid: str | int | None = None,
         retry_mode: bool = False,
+        linked_attempt_id: str | None = None,
     ) -> RunSummary:
         """Synchronous worker executing native Rust IPC and file-backed state updates."""
         self.run_lock.acquire()
@@ -873,31 +956,60 @@ class RustTikTokAdapter:
                     )
                     return summary.finish(self._now_utc())
 
-                from daily_streak.telegram.router import validate_retry_target
-
-                eligible, reason, matched_rec, _ = validate_retry_target(
-                    fresh_cfg,
-                    target_recipient,
-                    expected_uid=bound_expected_uid,
-                    owned_run_lock_token=self.run_lock.token,
-                    force=force,
-                    override_unresolved=override_unresolved,
-                    reconciled_daily_state=daily_state,
-                    now_provider=self.now_provider,
-                    data_dir_override=self.data_dir,
-                )
-                if not eligible or not matched_rec:
-                    logger.warning(
-                        "Post-RunLock retry validation rejected dispatch for @%s: %s",
-                        target_recipient,
-                        reason,
+                if linked_attempt_id and override_unresolved and not retry_mode:
+                    # Explicit Owner-authorized single retry of an UNCONFIRMED attempt:
+                    # Verify durable authorization record exists, matches UID, and has no linked attempt yet.
+                    from daily_streak.unconfirmed_resolution import (
+                        UnconfirmedDisposition,
+                        UnconfirmedResolutionStore,
+                        UnconfirmedStoreError,
                     )
-                    summary.selected_engine = self.engine_id
-                    summary.setup_error = f"RETRY_REJECTED: {reason}"
-                    return summary.finish(self._now_utc())
 
-                target_recipient = str(matched_rec.get("username") or target_recipient).strip().lstrip("@")
-                expected_recipient_uid = bound_expected_uid
+                    try:
+                        auth_rec = UnconfirmedResolutionStore(self.data_dir).get(str(linked_attempt_id), strict=True)
+                    except UnconfirmedStoreError as exc:
+                        summary.selected_engine = self.engine_id
+                        summary.setup_error = f"RETRY_REJECTED: ⛔ Lỗi đọc resolution store (Fail-Closed): {exc}"
+                        return summary.finish(self._now_utc())
+                    if (
+                        auth_rec is None
+                        or auth_rec.disposition != UnconfirmedDisposition.RETRY_CONSUMED
+                        or not auth_rec.retry_auth_consumed
+                        or auth_rec.new_attempt_id is not None
+                        or auth_rec.recipient_uid != bound_expected_uid
+                    ):
+                        summary.selected_engine = self.engine_id
+                        summary.setup_error = (
+                            f"RETRY_REJECTED: ⛔ Không có quyền retry 1 lần hợp lệ cho attempt `{linked_attempt_id}`."
+                        )
+                        return summary.finish(self._now_utc())
+                    expected_recipient_uid = bound_expected_uid
+                else:
+                    from daily_streak.telegram.router import validate_retry_target
+
+                    eligible, reason, matched_rec, _ = validate_retry_target(
+                        fresh_cfg,
+                        target_recipient,
+                        expected_uid=bound_expected_uid,
+                        owned_run_lock_token=self.run_lock.token,
+                        force=force,
+                        override_unresolved=override_unresolved,
+                        reconciled_daily_state=daily_state,
+                        now_provider=self.now_provider,
+                        data_dir_override=self.data_dir,
+                    )
+                    if not eligible or not matched_rec:
+                        logger.warning(
+                            "Post-RunLock retry validation rejected dispatch for @%s: %s",
+                            target_recipient,
+                            reason,
+                        )
+                        summary.selected_engine = self.engine_id
+                        summary.setup_error = f"RETRY_REJECTED: {reason}"
+                        return summary.finish(self._now_utc())
+
+                    target_recipient = str(matched_rec.get("username") or target_recipient).strip().lstrip("@")
+                    expected_recipient_uid = bound_expected_uid
 
             recipients_to_process = list(self.recipients)
             if bound_expected_uid is not None:
@@ -968,8 +1080,8 @@ class RustTikTokAdapter:
                 account_info = client.send_command("check_session", cookies_path=str(cookie_file))
                 logger.info(
                     "Rust HTTP Engine verified session for account: @%s (UID: %s)",
-                    account_info.get("username"),
-                    account_info.get("user_id"),
+                    account_info.get("username") if isinstance(account_info, Mapping) else None,
+                    account_info.get("user_id") if isinstance(account_info, Mapping) else None,
                 )
             except Exception as exc:
                 message = f"Session verification failed via Rust HTTP Engine: {exc}"
@@ -977,6 +1089,47 @@ class RustTikTokAdapter:
                 summary.setup_error = message
                 show_cookie_warning_if_ui_running()
                 return self._finish_run(summary)
+            raw_sender_account = account_info.get("username") if isinstance(account_info, Mapping) else None
+            sender_account_name = (
+                raw_sender_account.strip()
+                if isinstance(raw_sender_account, str) and raw_sender_account.strip()
+                else "w11user"
+            )
+
+            # 1b. Initialize VideoHealthManager & optional read-only preflight cache
+            raw_vh_cfg = self.config.get("video_health", {})
+            vh_cfg = raw_vh_cfg if isinstance(raw_vh_cfg, Mapping) else {}
+            vh_enabled = bool(vh_cfg.get("enabled", True))
+            cooldown_hours = float(vh_cfg.get("cooldown_hours", DEFAULT_COOLDOWN_HOURS))
+            quarantine_threshold = int(vh_cfg.get("quarantine_threshold", DEFAULT_QUARANTINE_THRESHOLD))
+            max_same_recipient_fallbacks = max(0, int(vh_cfg.get("max_same_recipient_fallbacks", 1)))
+            preflight_enabled = bool(vh_cfg.get("preflight_enabled", False))
+
+            video_health: VideoHealthManager | None = None
+            if vh_enabled:
+                video_health = VideoHealthManager(
+                    self.data_dir,
+                    cooldown_hours=cooldown_hours,
+                    quarantine_threshold=quarantine_threshold,
+                    now_provider=self._now_utc,
+                )
+            run_failed_video_ids: set[str] = set()
+            if preflight_enabled and video_health is not None:
+                try:
+                    pf_candidates, pf_enumerable = self._resolve_candidate_videos()
+                    if pf_enumerable and pf_candidates:
+                        pf_results = preflight_videos(pf_candidates)
+                        pf_quarantined = video_health.apply_preflight_results(pf_results)
+                        if pf_quarantined:
+                            logger.warning("Preflight quarantined unavailable video IDs: %s", pf_quarantined)
+                            run_failed_video_ids.update(pf_quarantined)
+                except ValueError as exc:
+                    logger.warning("Skipping video preflight because pool has no enumerable candidates: %s", exc)
+                except VideoHealthStoreError as exc:
+                    logger.error("VideoHealthStore corrupt during preflight (fail-safe): %s", exc)
+                    video_health = None
+                except Exception as exc:
+                    logger.warning("Video preflight failed (inconclusive, continuing): %s", exc)
 
             # 2. Iterate through configured recipients
             for recipient in recipients_to_process:
@@ -1101,19 +1254,155 @@ class RustTikTokAdapter:
                 username = str(recipient.get("username") or username)
                 recipient_name = str(recipient.get("name") or recipient.get("display_name") or recipient_name)
 
-                # Select video and validate content type
-                try:
-                    selected_video = self.video_pool.random_video()
-                    from daily_streak.videos import (
-                        ContentType,
-                        resolve_content_item,
-                    )
-                    content_item = resolve_content_item(selected_video)
-                    if not content_item.is_supported_for_send:
-                        rejection_msg = (
-                            content_item.rejection_reason
-                            or f"Content type '{content_item.content_type.value}' is not supported for Video Card delivery"
-                        )
+                # Select video using fresh locked health state & support at most 1 CONFIRMED_NOT_SENT fallback
+                max_video_attempts = 1 + (0 if self.dry_run else max_same_recipient_fallbacks)
+                fallback_from_attempt_id: str | None = str(linked_attempt_id).strip() if linked_attempt_id else None
+                halted_no_healthy_videos = False
+
+                for _video_attempt_idx in range(max_video_attempts):
+                    selected_video: str | None = None
+                    selected_cid = ""
+                    try:
+                        from daily_streak.videos import resolve_content_item
+
+                        candidates, is_enumerable_pool = self._resolve_candidate_videos()
+                        if video_health is not None:
+                            try:
+                                pick = video_health.select_video(
+                                    candidates,
+                                    excluded_canonical_ids=run_failed_video_ids,
+                                )
+                                if pick is None:
+                                    halted_no_healthy_videos = True
+                                    break
+                                selected_video, selected_cid = pick
+                            except VideoHealthStoreError as vh_exc:
+                                logger.error("VideoHealthStore corrupt (fail-safe read): %s", vh_exc)
+                                video_health = None
+                                selected_video = self.video_pool.random_video() if is_enumerable_pool else candidates[0]
+                                selected_cid = resolve_canonical_video_id(selected_video)
+                        else:
+                            selected_video = self.video_pool.random_video() if is_enumerable_pool else candidates[0]
+                            selected_cid = resolve_canonical_video_id(selected_video)
+
+                        content_item = resolve_content_item(selected_video)
+                        if content_item.item_id:
+                            selected_cid = str(content_item.item_id)
+                        if not content_item.is_supported_for_send:
+                            rejection_msg = (
+                                content_item.rejection_reason
+                                or f"Content type '{content_item.content_type.value}' is not supported for Video Card delivery"
+                            )
+                            cls_info = classify_delivery_error(
+                                f"Content classification rejected: {rejection_msg}",
+                                delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT.value,
+                                send_action_reached=False,
+                            )
+                            pre_att_id = f"rust_wss_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+                            if hasattr(self, "attempt_store") and self.attempt_store and not self.dry_run:
+                                pre_att = AttemptState(
+                                    attempt_id=pre_att_id,
+                                    recipient_username=username,
+                                    recipient_name=recipient_name,
+                                    recipient_uid=str(resolved_uid),
+                                    sender_account=sender_account_name,
+                                    selected_video_url=str(selected_video),
+                                    canonical_video_id=str(selected_cid),
+                                    started_at=datetime.now(timezone.utc).isoformat(),
+                                    finished_at=datetime.now(timezone.utc).isoformat(),
+                                    status="FAILED",
+                                    phase="PRE_SEND",
+                                    conversation_id=calc_cid or None,
+                                    send_action_reached=False,
+                                    selected_engine=self.engine_id,
+                                    terminal_delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT.value,
+                                    error_message=str(rejection_msg),
+                                    error_classification=cls_info.fingerprint,
+                                    case_id=fallback_from_attempt_id,
+                                )
+                                self.attempt_store.save(pre_att)
+                            if video_health is not None and not self.dry_run:
+                                try:
+                                    video_health.record_failure(
+                                        selected_cid,
+                                        selected_video,
+                                        cls_info,
+                                        recipient_uid=str(resolved_uid),
+                                        fallback_from_attempt_id=fallback_from_attempt_id,
+                                        fallback_to_attempt_id=pre_att_id if fallback_from_attempt_id else None,
+                                    )
+                                except VideoHealthStoreError as vh_exc:
+                                    logger.error("VideoHealthStore corrupt during write (fail-safe): %s", vh_exc)
+                                    video_health = None
+                            if cls_info.is_definitive_video_rejection and selected_cid:
+                                run_failed_video_ids.add(selected_cid)
+
+                            can_fallback = (
+                                cls_info.allow_same_recipient_fallback
+                                and not self.dry_run
+                                and (_video_attempt_idx + 1) < max_video_attempts
+                                and bool(selected_cid)
+                                and is_enumerable_pool
+                                and len(candidates) > 1
+                                and not (pause_store.is_paused() and not force)
+                                and not (cancellation_token is not None and getattr(cancellation_token, "is_set", lambda: False)())
+                                and not (not force and daily_state.is_completed(username))
+                                and self.run_lock.is_active()
+                            )
+                            if can_fallback and video_health is not None:
+                                try:
+                                    can_fallback = (
+                                        video_health.select_video(
+                                            candidates,
+                                            excluded_canonical_ids=run_failed_video_ids,
+                                        )
+                                        is not None
+                                    )
+                                except VideoHealthStoreError as vh_exc:
+                                    logger.error("VideoHealthStore corrupt during fallback check (fail-safe): %s", vh_exc)
+                                    video_health = None
+                                    can_fallback = False
+                            if can_fallback:
+                                # Revalidate AttemptStore unresolved state before any fallback attempt
+                                fresh_skip = self._resume_skip_result(
+                                    recipient,
+                                    daily_state,
+                                    force=force,
+                                    override_unresolved=override_unresolved,
+                                )
+                                if fresh_skip is None:
+                                    fallback_from_attempt_id = pre_att_id
+                                    logger.info(
+                                        "Pre-send video rejection for @%s (%s); failing over once to a healthy video (linked to %s).",
+                                        username,
+                                        selected_cid,
+                                        pre_att_id,
+                                    )
+                                    continue
+
+                            failed_res = RecipientResult(
+                                recipient_name=recipient_name,
+                                username=username,
+                                selected_video=selected_video,
+                                status=RecipientStatus.FAILED,
+                                delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT,
+                                attempts=1 if fallback_from_attempt_id else 0,
+                                error_message=f"Content classification rejected: {rejection_msg}",
+                                elapsed_seconds=0.0,
+                                unresolved_override=is_unresolved_override,
+                                selected_engine=self.engine_id,
+                                recipient_uid=str(resolved_uid),
+                                conversation_id=calc_cid or None,
+                                is_dry_run=bool(self.dry_run),
+                                send_action_reached=False,
+                            )
+                            summary.add_result(failed_res)
+                            self._report_recipient_result(failed_res, summary)
+                            break
+
+                        canonical_url = content_item.canonical_url
+                        video_id = content_item.item_id
+                    except Exception as exc:
                         failed_res = RecipientResult(
                             recipient_name=recipient_name,
                             username=username,
@@ -1121,284 +1410,393 @@ class RustTikTokAdapter:
                             status=RecipientStatus.FAILED,
                             delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT,
                             attempts=0,
-                            error_message=f"Content classification rejected: {rejection_msg}",
+                            error_message=f"Video selection failed: {exc}",
                             elapsed_seconds=0.0,
                             unresolved_override=is_unresolved_override,
                             selected_engine=self.engine_id,
                             recipient_uid=str(resolved_uid),
                             conversation_id=calc_cid or None,
-                            is_dry_run=is_dry_run,
+                            is_dry_run=bool(self.dry_run),
                             send_action_reached=False,
                         )
                         summary.add_result(failed_res)
                         self._report_recipient_result(failed_res, summary)
-                        continue
+                        break
 
-                    canonical_url = content_item.canonical_url
-                    video_id = content_item.item_id
-                except Exception as exc:
-                    failed_res = RecipientResult(
-                        recipient_name=recipient_name,
-                        username=username,
-                        selected_video=selected_video if "selected_video" in locals() else None,
-                        status=RecipientStatus.FAILED,
-                        delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT,
-                        attempts=0,
-                        error_message=f"Video selection failed: {exc}",
-                        elapsed_seconds=0.0,
-                        unresolved_override=is_unresolved_override,
-                        selected_engine=self.engine_id,
-                        recipient_uid=str(resolved_uid),
-                        conversation_id=calc_cid or None,
-                        is_dry_run=is_dry_run,
-                        send_action_reached=False,
-                    )
-                    summary.add_result(failed_res)
-                    self._report_recipient_result(failed_res, summary)
-                    continue
+                    # Re-check pause and cancellation immediately before starting recipient send mutation
+                    if pause_store.is_paused() and not force:
+                        logger.info("Batch execution paused by operator prior to send dispatch; halting further deliveries.")
+                        halted_no_healthy_videos = True
+                        break
+                    if cancellation_token is not None and getattr(cancellation_token, "is_set", lambda: False)():
+                        logger.info("Batch execution cancelled by operator prior to send dispatch; halting further deliveries.")
+                        halted_no_healthy_videos = True
+                        break
 
-                # Re-check pause and cancellation immediately before starting recipient send mutation
-                if pause_store.is_paused() and not force:
-                    logger.info("Batch execution paused by operator prior to send dispatch; halting further deliveries.")
-                    break
-                if cancellation_token is not None and getattr(cancellation_token, "is_set", lambda: False)():
-                    logger.info("Batch execution cancelled by operator prior to send dispatch; halting further deliveries.")
-                    break
+                    # Prepare candidate UIDs
+                    candidate_uids = [str(resolved_uid)]
 
-                # Prepare candidate UIDs
-                candidate_uids = [str(resolved_uid)]
-
-                t0 = time.monotonic()
-                attempt_id = f"rust_wss_{int(time.time())}_{uuid.uuid4().hex[:6]}"
-                is_dry_run = bool(self.dry_run)
-                if is_dry_run:
-                    logger.info("[DRY RUN] Simulating delivery validation for recipient @%s", username)
-                attempt = AttemptState(
-                    attempt_id=attempt_id,
-                    recipient_username=username,
-                    recipient_name=recipient_name,
-                    recipient_uid=str(resolved_uid),
-                    sender_account=account_info.get("username", "w11user"),
-                    selected_video_url=selected_video,
-                    canonical_video_id=str(video_id) if video_id else "",
-                    started_at=datetime.now(timezone.utc).isoformat(),
-                    status="SKIPPED" if is_dry_run else "IN_PROGRESS",
-                    phase="DRY_RUN" if is_dry_run else "MUTATION",
-                    conversation_id=calc_cid or None,
-                    send_action_reached=False if is_dry_run else True,
-                    send_action_at=None if is_dry_run else datetime.now(timezone.utc).isoformat(),
-                    selected_engine=self.engine_id,
-                    is_dry_run=is_dry_run,
-                    terminal_delivery_status="skipped" if is_dry_run else DeliveryStatus.CONFIRMED_NOT_SENT.value,
-                )
-                if hasattr(self, "attempt_store") and self.attempt_store:
-                    self.attempt_store.save(attempt)
-
-                try:
-                    cmd_kwargs: dict[str, Any] = {
-                        "cookies_path": str(cookie_file),
-                        "target_username": username,
-                        "candidate_uids": candidate_uids,
-                        "message_type": "video_card",
-                        "video_item_id": str(video_id) if video_id else "7412345678901234567",
-                        "author_name": "",
-                        "video_title": "shared video",
-                        "dry_run": self.dry_run,
-                    }
-                    if calc_cid:
-                        cmd_kwargs["conversation_id"] = calc_cid
-                    if self.device_id:
-                        cmd_kwargs["device_id"] = str(self.device_id)
-
-                    send_resp = client.send_command("send_message", **cmd_kwargs)
-
-                    elapsed = time.monotonic() - t0
-                    status_str = send_resp.get("status", "UNCONFIRMED")
-                    detail = send_resp.get("detail", "")
-
-                    if hasattr(self, "attempt_store") and self.attempt_store:
-                        attempt.status = status_str
-                        attempt.terminal_delivery_status = status_str.lower()
-                        attempt.finished_at = datetime.now(timezone.utc).isoformat()
-                        if is_dry_run or status_str == "SKIPPED":
-                            attempt.send_action_reached = False
-                            attempt.is_dry_run = True
-                            attempt.server_message_id = None
-                        elif send_resp.get("server_message_id"):
-                            attempt.server_message_id = str(send_resp["server_message_id"])
-                        if calc_cid:
-                            attempt.conversation_id = calc_cid
-                        if send_resp.get("client_message_id"):
-                            attempt.client_message_id = str(send_resp["client_message_id"])
-                        self.attempt_store.save(attempt)
-
-                    if status_str == "VERIFIED":
-                        result = RecipientResult(
-                            recipient_name=recipient_name,
-                            username=username,
-                            selected_video=selected_video,
-                            status=RecipientStatus.SUCCESS,
-                            delivery_status=DeliveryStatus.VERIFIED,
-                            attempts=1,
-                            elapsed_seconds=elapsed,
-                            selected_engine=self.engine_id,
-                            recipient_uid=str(resolved_uid),
-                            conversation_id=calc_cid or None,
-                            is_dry_run=is_dry_run,
-                            send_action_reached=True,
-                        )
-                        self._persist_success(daily_state, result)
-                    elif status_str == "SKIPPED":
-                        if is_dry_run:
-                            logger.info(
-                                "[DRY RUN] Read-only validation complete for recipient @%s; no message mutation sent",
-                                username,
-                            )
-                        result = RecipientResult(
-                            recipient_name=recipient_name,
-                            username=username,
-                            selected_video=selected_video,
-                            status=RecipientStatus.SKIPPED,
-                            delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT,
-                            attempts=0,
-                            error_message=detail,
-                            elapsed_seconds=elapsed,
-                            selected_engine=self.engine_id,
-                            recipient_uid=str(resolved_uid),
-                            conversation_id=calc_cid or None,
-                            is_dry_run=True,
-                            send_action_reached=False,
-                        )
-                    elif status_str == "CONFIRMED_NOT_SENT":
-                        result = RecipientResult(
-                            recipient_name=recipient_name,
-                            username=username,
-                            selected_video=selected_video,
-                            status=RecipientStatus.FAILED,
-                            delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT,
-                            attempts=1,
-                            error_message=detail,
-                            elapsed_seconds=elapsed,
-                            selected_engine=self.engine_id,
-                            recipient_uid=str(resolved_uid),
-                            conversation_id=calc_cid or None,
-                            is_dry_run=is_dry_run,
-                            send_action_reached=False,
-                        )
-                    elif status_str == "ACKNOWLEDGED_UNCONFIRMED":
-                        # INVARIANT: Never auto-retry unconfirmed delivery!
-                        msg = (
-                            f"Server acknowledged submission ({detail}), but delivery unconfirmed in conversation history"
-                        )
-                        result = RecipientResult(
-                            recipient_name=recipient_name,
-                            username=username,
-                            selected_video=selected_video,
-                            status=RecipientStatus.UNCONFIRMED,
-                            delivery_status=DeliveryStatus.ACKNOWLEDGED_UNCONFIRMED,
-                            attempts=1,
-                            error_message=msg,
-                            elapsed_seconds=elapsed,
-                            selected_engine=self.engine_id,
-                            recipient_uid=str(resolved_uid),
-                            conversation_id=calc_cid or None,
-                            is_dry_run=is_dry_run,
-                            send_action_reached=not is_dry_run,
-                        )
-                    elif status_str == "UNCONFIRMED":
-                        # INVARIANT: Never auto-retry unconfirmed delivery!
-                        result = RecipientResult(
-                            recipient_name=recipient_name,
-                            username=username,
-                            selected_video=selected_video,
-                            status=RecipientStatus.UNCONFIRMED,
-                            delivery_status=DeliveryStatus.UNCONFIRMED,
-                            attempts=1,
-                            error_message=f"Unconfirmed delivery: {detail}",
-                            elapsed_seconds=elapsed,
-                            selected_engine=self.engine_id,
-                            recipient_uid=str(resolved_uid),
-                            conversation_id=calc_cid or None,
-                            is_dry_run=is_dry_run,
-                            send_action_reached=not is_dry_run,
-                        )
-                    else:  # unknown status
-                        # INVARIANT: Never auto-retry unconfirmed delivery!
-                        result = RecipientResult(
-                            recipient_name=recipient_name,
-                            username=username,
-                            selected_video=selected_video,
-                            status=RecipientStatus.UNCONFIRMED,
-                            delivery_status=DeliveryStatus.UNCONFIRMED,
-                            attempts=1,
-                            error_message=f"Unconfirmed delivery (status {status_str}): {detail}",
-                            elapsed_seconds=elapsed,
-                            selected_engine=self.engine_id,
-                            recipient_uid=str(resolved_uid),
-                            conversation_id=calc_cid or None,
-                            is_dry_run=is_dry_run,
-                            send_action_reached=not is_dry_run,
-                        )
-
-                    result.unresolved_override = is_unresolved_override
-                    summary.add_result(result)
-                    self._report_recipient_result(result, summary)
-
-                except Exception as exc:
-                    elapsed = time.monotonic() - t0
-                    if hasattr(self, "attempt_store") and self.attempt_store:
-                        if is_dry_run:
-                            attempt.status = "SKIPPED"
-                            attempt.terminal_delivery_status = "skipped"
-                            attempt.send_action_reached = False
-                            attempt.is_dry_run = True
-                        else:
-                            attempt.status = "UNCONFIRMED"
-                            attempt.terminal_delivery_status = "unconfirmed"
-                            attempt.send_action_reached = True
-                        attempt.finished_at = datetime.now(timezone.utc).isoformat()
-                        attempt.error_message = f"Rust engine communication error during send: {exc}"
-                        attempt.error_classification = "IPC_COMMUNICATION_ERROR"
-                        self.attempt_store.save(attempt)
-
+                    t0 = time.monotonic()
+                    attempt_id = f"rust_wss_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+                    is_dry_run = bool(self.dry_run)
                     if is_dry_run:
-                        failed_res = RecipientResult(
-                            recipient_name=recipient_name,
-                            username=username,
-                            selected_video=selected_video,
-                            status=RecipientStatus.SKIPPED,
-                            delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT,
-                            attempts=0,
-                            error_message=f"Dry-run IPC communication error: {exc}",
-                            elapsed_seconds=elapsed,
-                            unresolved_override=is_unresolved_override,
-                            selected_engine=self.engine_id,
-                            recipient_uid=str(resolved_uid),
-                            conversation_id=calc_cid or None,
-                            is_dry_run=True,
-                            send_action_reached=False,
-                        )
-                    else:
-                        # INVARIANT 6: An ambiguous IPC / communication failure during send must NOT be marked CONFIRMED_NOT_SENT.
-                        # The send command was already dispatched to Rust and may have reached TikTok.
-                        failed_res = RecipientResult(
-                            recipient_name=recipient_name,
-                            username=username,
-                            selected_video=selected_video,
-                            status=RecipientStatus.UNCONFIRMED,
-                            delivery_status=DeliveryStatus.UNCONFIRMED,
-                            attempts=1,
-                            error_message=f"Rust engine communication error during send: {exc}",
-                            elapsed_seconds=elapsed,
-                            unresolved_override=is_unresolved_override,
-                            selected_engine=self.engine_id,
-                            recipient_uid=str(resolved_uid),
-                            conversation_id=calc_cid or None,
-                            is_dry_run=False,
-                            send_action_reached=True,
-                        )
-                    summary.add_result(failed_res)
-                    self._report_recipient_result(failed_res, summary)
+                        logger.info("[DRY RUN] Simulating delivery validation for recipient @%s", username)
+                    attempt = AttemptState(
+                        attempt_id=attempt_id,
+                        recipient_username=username,
+                        recipient_name=recipient_name,
+                        recipient_uid=str(resolved_uid),
+                        sender_account=sender_account_name,
+                        selected_video_url=str(selected_video),
+                        canonical_video_id=str(video_id) if video_id else str(selected_cid),
+                        started_at=datetime.now(timezone.utc).isoformat(),
+                        status="SKIPPED" if is_dry_run else "IN_PROGRESS",
+                        phase="DRY_RUN" if is_dry_run else "MUTATION",
+                        conversation_id=calc_cid or None,
+                        send_action_reached=False if is_dry_run else True,
+                        send_action_at=None if is_dry_run else datetime.now(timezone.utc).isoformat(),
+                        selected_engine=self.engine_id,
+                        is_dry_run=is_dry_run,
+                        terminal_delivery_status="skipped" if is_dry_run else DeliveryStatus.CONFIRMED_NOT_SENT.value,
+                        case_id=fallback_from_attempt_id,
+                    )
+                    if hasattr(self, "attempt_store") and self.attempt_store:
+                        self.attempt_store.save(attempt)
+
+                    try:
+                        cmd_kwargs: dict[str, Any] = {
+                            "cookies_path": str(cookie_file),
+                            "target_username": username,
+                            "candidate_uids": candidate_uids,
+                            "message_type": "video_card",
+                            "video_item_id": str(video_id) if video_id else "7412345678901234567",
+                            "author_name": "",
+                            "video_title": "shared video",
+                            "dry_run": self.dry_run,
+                        }
+                        if calc_cid:
+                            cmd_kwargs["conversation_id"] = calc_cid
+                        if self.device_id:
+                            cmd_kwargs["device_id"] = str(self.device_id)
+
+                        send_resp = client.send_command("send_message", **cmd_kwargs)
+
+                        elapsed = time.monotonic() - t0
+                        status_str = send_resp.get("status", "UNCONFIRMED")
+                        detail = send_resp.get("detail", "")
+                        effective_cid = str(video_id) if video_id else selected_cid
+
+                        if hasattr(self, "attempt_store") and self.attempt_store:
+                            attempt.status = status_str
+                            attempt.terminal_delivery_status = status_str.lower()
+                            attempt.finished_at = datetime.now(timezone.utc).isoformat()
+                            if is_dry_run or status_str == "SKIPPED":
+                                attempt.send_action_reached = False
+                                attempt.is_dry_run = True
+                                attempt.server_message_id = None
+                            elif send_resp.get("server_message_id"):
+                                attempt.server_message_id = str(send_resp["server_message_id"])
+                            if calc_cid:
+                                attempt.conversation_id = calc_cid
+                            if send_resp.get("client_message_id"):
+                                attempt.client_message_id = str(send_resp["client_message_id"])
+                            if status_str != "VERIFIED" and status_str != "SKIPPED":
+                                cls_meta = classify_delivery_error(
+                                    detail,
+                                    delivery_status=status_str.lower(),
+                                    send_action_reached=(status_str != "CONFIRMED_NOT_SENT") and not is_dry_run,
+                                )
+                                attempt.error_classification = cls_meta.fingerprint
+                            self.attempt_store.save(attempt)
+
+                        if status_str == "VERIFIED":
+                            if video_health is not None and not is_dry_run and effective_cid:
+                                try:
+                                    video_health.record_success(
+                                        effective_cid,
+                                        selected_video,
+                                        recipient_uid=str(resolved_uid),
+                                    )
+                                except VideoHealthStoreError as vh_exc:
+                                    logger.error("VideoHealthStore corrupt during success write (fail-safe): %s", vh_exc)
+                                    video_health = None
+                            result = RecipientResult(
+                                recipient_name=recipient_name,
+                                username=username,
+                                selected_video=selected_video,
+                                status=RecipientStatus.SUCCESS,
+                                delivery_status=DeliveryStatus.VERIFIED,
+                                attempts=2 if fallback_from_attempt_id else 1,
+                                elapsed_seconds=elapsed,
+                                selected_engine=self.engine_id,
+                                recipient_uid=str(resolved_uid),
+                                conversation_id=calc_cid or None,
+                                is_dry_run=is_dry_run,
+                                send_action_reached=True,
+                            )
+                            self._persist_success(daily_state, result)
+                        elif status_str == "SKIPPED":
+                            if is_dry_run:
+                                logger.info(
+                                    "[DRY RUN] Read-only validation complete for recipient @%s; no message mutation sent",
+                                    username,
+                                )
+                            result = RecipientResult(
+                                recipient_name=recipient_name,
+                                username=username,
+                                selected_video=selected_video,
+                                status=RecipientStatus.SKIPPED,
+                                delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT,
+                                attempts=0,
+                                error_message=detail,
+                                elapsed_seconds=elapsed,
+                                selected_engine=self.engine_id,
+                                recipient_uid=str(resolved_uid),
+                                conversation_id=calc_cid or None,
+                                is_dry_run=True,
+                                send_action_reached=False,
+                            )
+                        elif status_str == "CONFIRMED_NOT_SENT":
+                            cls_info = classify_delivery_error(
+                                detail,
+                                delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT.value,
+                                send_action_reached=False,
+                            )
+                            if video_health is not None and not is_dry_run and effective_cid:
+                                try:
+                                    video_health.record_failure(
+                                        effective_cid,
+                                        selected_video,
+                                        cls_info,
+                                        recipient_uid=str(resolved_uid),
+                                        fallback_from_attempt_id=fallback_from_attempt_id,
+                                        fallback_to_attempt_id=attempt_id if fallback_from_attempt_id else None,
+                                    )
+                                except VideoHealthStoreError as vh_exc:
+                                    logger.error("VideoHealthStore corrupt during failure write (fail-safe): %s", vh_exc)
+                                    video_health = None
+                            if cls_info.is_definitive_video_rejection and effective_cid:
+                                run_failed_video_ids.add(effective_cid)
+
+                            can_fallback = (
+                                cls_info.allow_same_recipient_fallback
+                                and not is_dry_run
+                                and (_video_attempt_idx + 1) < max_video_attempts
+                                and bool(effective_cid)
+                                and is_enumerable_pool
+                                and len(candidates) > 1
+                                and not (pause_store.is_paused() and not force)
+                                and not (cancellation_token is not None and getattr(cancellation_token, "is_set", lambda: False)())
+                                and not (not force and daily_state.is_completed(username))
+                                and self.run_lock.is_active()
+                            )
+                            if can_fallback and video_health is not None:
+                                try:
+                                    can_fallback = (
+                                        video_health.select_video(
+                                            candidates,
+                                            excluded_canonical_ids=run_failed_video_ids,
+                                        )
+                                        is not None
+                                    )
+                                except VideoHealthStoreError as vh_exc:
+                                    logger.error("VideoHealthStore corrupt during fallback check (fail-safe): %s", vh_exc)
+                                    video_health = None
+                                    can_fallback = False
+                            if can_fallback:
+                                fresh_skip = self._resume_skip_result(
+                                    recipient,
+                                    daily_state,
+                                    force=force,
+                                    override_unresolved=override_unresolved,
+                                )
+                                if fresh_skip is None:
+                                    fallback_from_attempt_id = attempt_id
+                                    logger.info(
+                                        "Confirmed-not-sent video rejection for @%s (%s); failing over once to a healthy video (linked to %s).",
+                                        username,
+                                        effective_cid,
+                                        attempt_id,
+                                    )
+                                    continue
+
+                            result = RecipientResult(
+                                recipient_name=recipient_name,
+                                username=username,
+                                selected_video=selected_video,
+                                status=RecipientStatus.FAILED,
+                                delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT,
+                                attempts=2 if fallback_from_attempt_id else 1,
+                                error_message=detail,
+                                elapsed_seconds=elapsed,
+                                selected_engine=self.engine_id,
+                                recipient_uid=str(resolved_uid),
+                                conversation_id=calc_cid or None,
+                                is_dry_run=is_dry_run,
+                                send_action_reached=False,
+                            )
+                        elif status_str == "ACKNOWLEDGED_UNCONFIRMED":
+                            # INVARIANT: Never auto-retry unconfirmed delivery!
+                            cls_info = classify_delivery_error(
+                                detail,
+                                delivery_status=DeliveryStatus.ACKNOWLEDGED_UNCONFIRMED.value,
+                                send_action_reached=not is_dry_run,
+                            )
+                            if video_health is not None and not is_dry_run and effective_cid:
+                                try:
+                                    video_health.record_failure(
+                                        effective_cid,
+                                        selected_video,
+                                        cls_info,
+                                        recipient_uid=str(resolved_uid),
+                                    )
+                                except VideoHealthStoreError as vh_exc:
+                                    logger.error("VideoHealthStore corrupt during failure write (fail-safe): %s", vh_exc)
+                                    video_health = None
+                            if cls_info.is_definitive_video_rejection and effective_cid:
+                                run_failed_video_ids.add(effective_cid)
+                            msg = (
+                                f"Server acknowledged submission ({detail}), but delivery unconfirmed in conversation history"
+                            )
+                            result = RecipientResult(
+                                recipient_name=recipient_name,
+                                username=username,
+                                selected_video=selected_video,
+                                status=RecipientStatus.UNCONFIRMED,
+                                delivery_status=DeliveryStatus.ACKNOWLEDGED_UNCONFIRMED,
+                                attempts=1,
+                                error_message=msg,
+                                elapsed_seconds=elapsed,
+                                selected_engine=self.engine_id,
+                                recipient_uid=str(resolved_uid),
+                                conversation_id=calc_cid or None,
+                                is_dry_run=is_dry_run,
+                                send_action_reached=not is_dry_run,
+                            )
+                        elif status_str == "UNCONFIRMED":
+                            # INVARIANT: Never auto-retry unconfirmed delivery!
+                            cls_info = classify_delivery_error(
+                                detail,
+                                delivery_status=DeliveryStatus.UNCONFIRMED.value,
+                                send_action_reached=not is_dry_run,
+                            )
+                            if video_health is not None and not is_dry_run and effective_cid:
+                                try:
+                                    video_health.record_failure(
+                                        effective_cid,
+                                        selected_video,
+                                        cls_info,
+                                        recipient_uid=str(resolved_uid),
+                                    )
+                                except VideoHealthStoreError as vh_exc:
+                                    logger.error("VideoHealthStore corrupt during failure write (fail-safe): %s", vh_exc)
+                                    video_health = None
+                            if cls_info.is_definitive_video_rejection and effective_cid:
+                                run_failed_video_ids.add(effective_cid)
+                            result = RecipientResult(
+                                recipient_name=recipient_name,
+                                username=username,
+                                selected_video=selected_video,
+                                status=RecipientStatus.UNCONFIRMED,
+                                delivery_status=DeliveryStatus.UNCONFIRMED,
+                                attempts=1,
+                                error_message=f"Unconfirmed delivery: {detail}",
+                                elapsed_seconds=elapsed,
+                                selected_engine=self.engine_id,
+                                recipient_uid=str(resolved_uid),
+                                conversation_id=calc_cid or None,
+                                is_dry_run=is_dry_run,
+                                send_action_reached=not is_dry_run,
+                            )
+                        else:  # unknown status
+                            # INVARIANT: Never auto-retry unconfirmed delivery!
+                            result = RecipientResult(
+                                recipient_name=recipient_name,
+                                username=username,
+                                selected_video=selected_video,
+                                status=RecipientStatus.UNCONFIRMED,
+                                delivery_status=DeliveryStatus.UNCONFIRMED,
+                                attempts=1,
+                                error_message=f"Unconfirmed delivery (status {status_str}): {detail}",
+                                elapsed_seconds=elapsed,
+                                selected_engine=self.engine_id,
+                                recipient_uid=str(resolved_uid),
+                                conversation_id=calc_cid or None,
+                                is_dry_run=is_dry_run,
+                                send_action_reached=not is_dry_run,
+                            )
+
+                        result.unresolved_override = is_unresolved_override
+                        summary.add_result(result)
+                        self._report_recipient_result(result, summary)
+                        break
+
+                    except Exception as exc:
+                        elapsed = time.monotonic() - t0
+                        if hasattr(self, "attempt_store") and self.attempt_store:
+                            if is_dry_run:
+                                attempt.status = "SKIPPED"
+                                attempt.terminal_delivery_status = "skipped"
+                                attempt.send_action_reached = False
+                                attempt.is_dry_run = True
+                            else:
+                                attempt.status = "UNCONFIRMED"
+                                attempt.terminal_delivery_status = "unconfirmed"
+                                attempt.send_action_reached = True
+                            attempt.finished_at = datetime.now(timezone.utc).isoformat()
+                            attempt.error_message = f"Rust engine communication error during send: {exc}"
+                            attempt.error_classification = "IPC_COMMUNICATION_ERROR"
+                            self.attempt_store.save(attempt)
+
+                        if is_dry_run:
+                            failed_res = RecipientResult(
+                                recipient_name=recipient_name,
+                                username=username,
+                                selected_video=selected_video,
+                                status=RecipientStatus.SKIPPED,
+                                delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT,
+                                attempts=0,
+                                error_message=f"Dry-run IPC communication error: {exc}",
+                                elapsed_seconds=elapsed,
+                                unresolved_override=is_unresolved_override,
+                                selected_engine=self.engine_id,
+                                recipient_uid=str(resolved_uid),
+                                conversation_id=calc_cid or None,
+                                is_dry_run=True,
+                                send_action_reached=False,
+                            )
+                        else:
+                            # INVARIANT 6: An ambiguous IPC / communication failure during send must NOT be marked CONFIRMED_NOT_SENT.
+                            # The send command was already dispatched to Rust and may have reached TikTok.
+                            failed_res = RecipientResult(
+                                recipient_name=recipient_name,
+                                username=username,
+                                selected_video=selected_video,
+                                status=RecipientStatus.UNCONFIRMED,
+                                delivery_status=DeliveryStatus.UNCONFIRMED,
+                                attempts=1,
+                                error_message=f"Rust engine communication error during send: {exc}",
+                                elapsed_seconds=elapsed,
+                                unresolved_override=is_unresolved_override,
+                                selected_engine=self.engine_id,
+                                recipient_uid=str(resolved_uid),
+                                conversation_id=calc_cid or None,
+                                is_dry_run=False,
+                                send_action_reached=True,
+                            )
+                        summary.add_result(failed_res)
+                        self._report_recipient_result(failed_res, summary)
+                        break
+
+                if halted_no_healthy_videos:
+                    if not (pause_store.is_paused() and not force) and not (
+                        cancellation_token is not None and getattr(cancellation_token, "is_set", lambda: False)()
+                    ):
+                        msg = "No healthy videos remaining in pool; halting batch safely."
+                        logger.error(msg)
+                        if summary.setup_error is None:
+                            summary.setup_error = msg
+                    break
 
             return self._finish_run(summary)
         finally:

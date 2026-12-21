@@ -333,7 +333,20 @@ class AttemptStore:
 
     def get_unresolved_recipients(self, *, strict: bool = True) -> dict[str, str]:
         """Return a mapping of username -> status for any unconfirmed or in-progress attempts in AttemptStore."""
+        from daily_streak.unconfirmed_resolution import (
+            RESOLVED_DISPOSITIONS,
+            UnconfirmedResolutionStore,
+            UnconfirmedStoreError,
+        )
+
         verified_attempt_ids = self._get_verified_attempt_ids()
+        try:
+            resolutions = UnconfirmedResolutionStore(self.data_dir).load_all(strict=strict)
+        except UnconfirmedStoreError as exc:
+            if strict:
+                raise HistoryReadError(f"Corrupt unconfirmed resolution store: {exc}") from exc
+            resolutions = {}
+
         unresolved: dict[str, str] = {}
         for file in sorted(self.data_dir.glob(f"{OBSERVER_ATTEMPT_PREFIX}*.json")):
             try:
@@ -351,6 +364,10 @@ class AttemptStore:
             attempt_id = data.get("attempt_id")
             if attempt_id and str(attempt_id) in verified_attempt_ids:
                 continue
+            if attempt_id:
+                rec = resolutions.get(str(attempt_id))
+                if rec is not None and rec.disposition in RESOLVED_DISPOSITIONS:
+                    continue
 
             username = data.get("recipient_username")
             if not username or not isinstance(username, str):

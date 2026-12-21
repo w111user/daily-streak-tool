@@ -189,3 +189,69 @@ def owner_remove_confirm_keyboard(token: str) -> Any:
         ]
     ]
     return InlineKeyboardMarkup(keyboard)
+
+
+def video_health_keyboard(
+    resettable_video_ids: list[str],
+    *,
+    can_reset: bool = False,
+) -> Any:
+    """Keyboard for /video-health with optional Owner-only reset buttons."""
+    keyboard: list[list[Any]] = []
+    if can_reset:
+        for cid in resettable_video_ids[:5]:
+            short_id = cid[-8:] if len(cid) > 8 else cid
+            keyboard.append(
+                [InlineKeyboardButton(f"♻️ Reset video …{short_id}", callback_data=f"video_health_reset_preview:{cid}")]
+            )
+    keyboard.append([InlineKeyboardButton("« Quay lại Menu chính", callback_data="menu:main")])
+    return InlineKeyboardMarkup(keyboard)
+
+
+def video_health_reset_confirm_keyboard(token: str) -> Any:
+    """Two-step confirmation keyboard for Owner video health reset."""
+    keyboard = [
+        [
+            InlineKeyboardButton("✅ Xác nhận Reset", callback_data=f"video_health_reset_confirm:{token}"),
+            InlineKeyboardButton("❌ Hủy bỏ", callback_data=f"video_health_reset_cancel:{token}"),
+        ]
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+
+def unconfirmed_list_keyboard(current_page: int, total_pages: int) -> Any:
+    """Pagination keyboard for /unconfirmed (read-only navigation; no bulk actions)."""
+    keyboard: list[list[Any]] = []
+    if total_pages > 1:
+        nav: list[Any] = []
+        if current_page > 1:
+            nav.append(InlineKeyboardButton("« Trước", callback_data=f"unconf_page:{current_page - 1}"))
+        nav.append(InlineKeyboardButton(f"Trang {current_page}/{total_pages}", callback_data="noop"))
+        if current_page < total_pages:
+            nav.append(InlineKeyboardButton("Sau »", callback_data=f"unconf_page:{current_page + 1}"))
+        keyboard.append(nav)
+    keyboard.append([InlineKeyboardButton("« Quay lại Menu chính", callback_data="menu:main")])
+    return InlineKeyboardMarkup(keyboard)
+
+
+def unconfirmed_resolve_keyboard(attempt_id: str) -> Any:
+    """Owner-only resolution action keyboard for a single UNCONFIRMED attempt."""
+    keyboard = [
+        [InlineKeyboardButton("🔍 A. RECONCILE (Kiểm tra lại)", callback_data=f"unconf_reconcile:{attempt_id}")],
+        [InlineKeyboardButton("🗂 B. CLOSE WITHOUT RETRY", callback_data=f"unconf_close_preview:{attempt_id}")],
+        [InlineKeyboardButton("🔁 C. AUTHORIZE ONE RETRY", callback_data=f"unconf_retry_preview:{attempt_id}")],
+        [InlineKeyboardButton("« Quay lại Menu chính", callback_data="menu:main")],
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+
+def unconfirmed_confirm_keyboard(action_prefix: str, token: str) -> Any:
+    """Two-step confirmation keyboard for Owner close or one-time retry."""
+    label = "🔁 Xác nhận GỬI LẠI 1 LẦN" if action_prefix == "unconf_retry" else "🗂 Xác nhận ĐÓNG (Không retry)"
+    keyboard = [
+        [
+            InlineKeyboardButton(label, callback_data=f"{action_prefix}_confirm:{token}"),
+            InlineKeyboardButton("❌ Hủy bỏ", callback_data=f"{action_prefix}_cancel:{token}"),
+        ]
+    ]
+    return InlineKeyboardMarkup(keyboard)

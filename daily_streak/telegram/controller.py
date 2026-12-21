@@ -38,6 +38,8 @@ from daily_streak.telegram.keyboards import (
     owner_remove_confirm_keyboard,
     stop_confirm_keyboard,
     streaks_keyboard,
+    video_health_reset_confirm_keyboard,
+    unconfirmed_confirm_keyboard,
 )
 from daily_streak.telegram.lock import ControllerLock
 from daily_streak.telegram.logs import LogReader
@@ -138,6 +140,7 @@ class TelegramControllerV2:
         start_onboarding_only: bool = False,
         staging_read_only: bool = False,
         production_read_only_pilot: bool = False,
+        unconfirmed_reconciler: Callable[..., Any] | None = None,
     ) -> None:
         if staging_read_only and production_read_only_pilot:
             raise ValueError("staging_read_only and production_read_only_pilot are mutually exclusive")
@@ -152,6 +155,7 @@ class TelegramControllerV2:
         self._sender_lock = asyncio.Lock()
         self._streaks_refresh_lock = asyncio.Lock()
         self._streak_refresher = streak_refresher
+        self._unconfirmed_reconciler = unconfirmed_reconciler
 
         initial_config = self.config_loader(self.config_path)
 
@@ -1338,6 +1342,64 @@ class TelegramControllerV2:
         )
         await msg.reply_text(text, reply_markup=owner_remove_confirm_keyboard(conf.token), parse_mode="Markdown")
 
+    async def handle_video_health(self, update: Any, context: Any) -> None:
+        """Handle /video-health (VIEWER read-only, Owner sees two-step reset controls)."""
+        if not await self._check_permission(update, Role.VIEWER, refresh_session=False, action="cmd:video_health"):
+            return
+        msg = getattr(update, "effective_message", None) or getattr(update, "message", None)
+        if msg is None:
+            return
+        _, actual_role, _ = self.auth_manager.is_authorized(update, Role.VIEWER, refresh_session=False)
+        self._get_config()
+        text, markup = await self.router.render_video_health(role=actual_role)
+        await msg.reply_text(text, reply_markup=markup, parse_mode="Markdown")
+
+    async def _run_read_only_reconcile(self, cfg: Mapping[str, Any], attempt: Any) -> dict[str, Any]:
+        """Run read-only DM delivery verification without triggering any send mutation."""
+        if self._unconfirmed_reconciler is None:
+            return {
+                "outcome": "inconclusive",
+                "evidence": "Không có nguồn đối soát DM trực tiếp; giữ nguyên UNCONFIRMED.",
+            }
+        try:
+            res = self._unconfirmed_reconciler(cfg, attempt)
+            if asyncio.iscoroutine(res):
+                res = await res
+            if isinstance(res, Mapping):
+                return dict(res)
+            return {"outcome": "inconclusive", "evidence": "Kết quả đối soát không hợp lệ."}
+        except Exception as exc:
+            return {"outcome": "inconclusive", "evidence": f"Lỗi đối soát read-only: {exc}"}
+
+    async def handle_unconfirmed(self, update: Any, context: Any) -> None:
+        """Handle /unconfirmed [stats | <attempt_id> | resolve <attempt_id>]."""
+        args = list(getattr(context, "args", None) or [])
+        msg = getattr(update, "effective_message", None) or getattr(update, "message", None)
+        if msg is None:
+            return
+
+        if args and str(args[0]).strip().lower() == "resolve":
+            if not await self._check_permission(update, Role.OWNER, refresh_session=False, action="cmd:unconfirmed_resolve"):
+                return
+            if len(args) < 2 or not str(args[1]).strip():
+                await msg.reply_text("Cú pháp: `/unconfirmed resolve <attempt_id>`", parse_mode="Markdown")
+                return
+            self._get_config()
+            text, markup = await self.router.render_unconfirmed_resolve(str(args[1]).strip())
+            await msg.reply_text(text, reply_markup=markup, parse_mode="Markdown")
+            return
+
+        if not await self._check_permission(update, Role.VIEWER, refresh_session=False, action="cmd:unconfirmed"):
+            return
+        self._get_config()
+        if not args:
+            text, markup = await self.router.render_unconfirmed_list(page=1)
+        elif str(args[0]).strip().lower() == "stats":
+            text, markup = await self.router.render_unconfirmed_stats()
+        else:
+            text, markup = await self.router.render_unconfirmed_detail(str(args[0]).strip())
+        await msg.reply_text(text, reply_markup=markup, parse_mode="Markdown")
+
     # -------------------------------------------------------------------------
     # Callback Query Router
     # -------------------------------------------------------------------------
@@ -1936,6 +1998,456 @@ class TelegramControllerV2:
                 pass
             return
 
+        # 9. Video Health Owner-only Two-Step Reset
+        if data.startswith("video_health_reset_preview:"):
+            if not await self._check_permission(update, Role.OWNER, refresh_session=False, action="video_health_reset_preview"):
+                return
+            if await self._reject_if_pilot_read_only(update):
+                return
+            canonical_id = data.split(":", 1)[1].strip()
+            if not canonical_id:
+                await query.answer("Video ID không hợp lệ.", show_alert=True)
+                return
+            conf = self.confirmation_manager.create(
+                "video_health_reset",
+                user_id,
+                chat_id,
+                target=canonical_id,
+                ttl_seconds=CONFIRMATION_EXPIRATION_SECONDS,
+                metadata={"canonical_video_id": canonical_id},
+            )
+            await query.answer("Vui lòng xác nhận reset trạng thái video.")
+            text = (
+                "♻️ *Xác nhận Reset Trạng thái Video Health*\n\n"
+                f"• *Canonical Video ID:* `{sanitize_telegram_code(canonical_id)}`\n"
+                "• Thao tác này sẽ đưa video về trạng thái `HEALTHY` và xóa bộ đếm lỗi.\n\n"
+                "⏳ *Yêu cầu xác nhận sẽ hết hạn sau 60 giây.*"
+            )
+            try:
+                await query.edit_message_text(
+                    text,
+                    reply_markup=video_health_reset_confirm_keyboard(conf.token),
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                pass
+            return
+
+        if data.startswith(("video_health_reset_confirm:", "video_health_reset_cancel:")):
+            action, token = data.split(":", 1)
+            if not await self._check_permission(update, Role.OWNER, refresh_session=False, action=action):
+                return
+            if action == "video_health_reset_cancel":
+                conf = self._confirmations.get(token)
+                if not conf or conf.consumed or conf.is_expired() or conf.action != "video_health_reset":
+                    await query.answer("Yêu cầu đã hết hạn hoặc không tồn tại.", show_alert=True)
+                    return
+                cancelled, cancel_msg = self.confirmation_manager.cancel(token, user_id, chat_id)
+                if not cancelled:
+                    await query.answer(cancel_msg, show_alert=True)
+                    return
+                await query.answer("Đã hủy.")
+                try:
+                    await query.edit_message_text("❌ *Đã hủy thao tác reset Video Health.*", parse_mode="Markdown")
+                except Exception:
+                    pass
+                return
+
+            if await self._reject_if_pilot_read_only(update):
+                return
+            valid, conf, reason = self.confirmation_manager.validate_and_consume(
+                token,
+                user_id,
+                chat_id,
+                expected_action="video_health_reset",
+            )
+            if not valid or conf is None:
+                await query.answer(reason, show_alert=True)
+                return
+            if not await self._check_permission(update, Role.OWNER, refresh_session=False, action="video_health_reset_dispatch"):
+                return
+            canonical_id = str(conf.metadata.get("canonical_video_id") or conf.target or "").strip()
+            from daily_streak.video_health import VideoHealthManager, VideoHealthStoreError
+
+            try:
+                cfg = self._get_config()
+                VideoHealthManager(get_data_dir(cfg, account_name=self.account_name), now_provider=self.now_provider).owner_reset_video(
+                    canonical_id, actor_user_id=int(user_id)
+                )
+            except VideoHealthStoreError as exc:
+                await query.answer(f"Lỗi video-health store: {exc}", show_alert=True)
+                return
+
+            await query.answer("Đã reset trạng thái video về HEALTHY.")
+            text, markup = await self.router.render_video_health(role=Role.OWNER)
+            try:
+                await query.edit_message_text(
+                    f"✅ *Đã reset video `{sanitize_telegram_code(canonical_id)}` về `HEALTHY`.*\n\n{text}",
+                    reply_markup=markup,
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                pass
+            return
+
+        # 10. UNCONFIRMED Management Callbacks (Read-only pagination for Viewer+, Resolution strictly Owner-only)
+        if data.startswith("unconf_page:"):
+            try:
+                page = int(data.split(":", 1)[1])
+            except ValueError:
+                await query.answer("Trang không hợp lệ.", show_alert=True)
+                return
+            self._get_config()
+            text, markup = await self.router.render_unconfirmed_list(page=page)
+            await query.answer()
+            try:
+                await query.edit_message_text(text, reply_markup=markup, parse_mode="Markdown")
+            except Exception:
+                pass
+            return
+
+        if data.startswith("unconf_reconcile:"):
+            if not await self._check_permission(update, Role.OWNER, refresh_session=False, action="unconf_reconcile"):
+                return
+            if await self._reject_if_pilot_read_only(update):
+                return
+            attempt_id = data.split(":", 1)[1].strip()
+            cfg = self._get_config()
+            data_dir = get_data_dir(cfg, account_name=self.account_name)
+            from daily_streak.live_observer import AttemptStore
+            from daily_streak.unconfirmed_resolution import UnconfirmedResolutionStore, UnconfirmedStoreError
+
+            att = AttemptStore(data_dir).load(attempt_id)
+            if att is None:
+                await query.answer("Không tìm thấy attempt.", show_alert=True)
+                return
+            recon = await self._run_read_only_reconcile(cfg, att)
+            outcome = str(recon.get("outcome") or "inconclusive").strip().lower()
+            evidence = str(recon.get("evidence") or "")
+            res_store = UnconfirmedResolutionStore(data_dir, now_provider=self.now_provider)
+            try:
+                if outcome == "verified":
+                    res_store.record_reconciled_verified(att, actor_id=int(user_id), evidence=evidence)
+                    note = f"✅ Đã xác minh VERIFIED: {evidence}"
+                elif outcome == "confirmed_not_sent":
+                    res_store.record_reconciled_not_sent(att, actor_id=int(user_id), evidence=evidence)
+                    note = f"📭 Đã xác minh CONFIRMED_NOT_SENT: {evidence}"
+                else:
+                    res_store.record_reconciled_inconclusive(att, actor_id=int(user_id), evidence=evidence)
+                    note = f"⚠️ Kết quả đối soát chưa đủ kết luận — giữ nguyên UNCONFIRMED ({evidence})"
+            except UnconfirmedStoreError as exc:
+                await query.answer(f"Lỗi resolution store (fail-closed): {exc}", show_alert=True)
+                return
+            await query.answer("Đã hoàn tất đối soát read-only.")
+            text, markup = await self.router.render_unconfirmed_detail(attempt_id, reconciliation_note=note)
+            try:
+                await query.edit_message_text(f"{note}\n\n{text}", reply_markup=markup, parse_mode="Markdown")
+            except Exception:
+                pass
+            return
+
+        if data.startswith("unconf_close_preview:"):
+            if not await self._check_permission(update, Role.OWNER, refresh_session=False, action="unconf_close_preview"):
+                return
+            if await self._reject_if_pilot_read_only(update):
+                return
+            attempt_id = data.split(":", 1)[1].strip()
+            cfg = self._get_config()
+            data_dir = get_data_dir(cfg, account_name=self.account_name)
+            from daily_streak.live_observer import AttemptStore
+
+            att = AttemptStore(data_dir).load(attempt_id)
+            if att is None:
+                await query.answer("Không tìm thấy attempt.", show_alert=True)
+                return
+            conf = self.confirmation_manager.create(
+                "unconfirmed_close",
+                user_id,
+                chat_id,
+                target=attempt_id,
+                ttl_seconds=CONFIRMATION_EXPIRATION_SECONDS,
+                metadata={
+                    "attempt_id": attempt_id,
+                    "recipient_uid": str(att.recipient_uid or "").strip(),
+                },
+            )
+            await query.answer("Vui lòng xác nhận đóng hold UNCONFIRMED.")
+            text = (
+                "🗂 *Xác nhận ĐÓNG Hold (CLOSE WITHOUT RETRY)*\n\n"
+                f"• *Attempt:* `{sanitize_telegram_code(attempt_id)}`\n"
+                f"• *Recipient:* `@{sanitize_telegram_code(str(att.recipient_username or 'unknown'))}` (UID: `{sanitize_telegram_code(str(att.recipient_uid or 'N/A'))}`)\n"
+                "• Ghi nhận disposition `MANUALLY_CLOSED_UNKNOWN`.\n"
+                "• Bản ghi gốc `UNCONFIRMED` vẫn được lưu vĩnh viễn.\n"
+                "• Không tạo quyền retry và không gửi lại trong chu kỳ hôm nay.\n\n"
+                "⏳ *Hết hạn sau 60 giây.*"
+            )
+            try:
+                await query.edit_message_text(text, reply_markup=unconfirmed_confirm_keyboard("unconf_close", conf.token), parse_mode="Markdown")
+            except Exception:
+                pass
+            return
+
+        if data.startswith(("unconf_close_confirm:", "unconf_close_cancel:")):
+            action, token = data.split(":", 1)
+            if not await self._check_permission(update, Role.OWNER, refresh_session=False, action=action):
+                return
+            if action == "unconf_close_cancel":
+                conf = self._confirmations.get(token)
+                if not conf or conf.consumed or conf.is_expired() or conf.action != "unconfirmed_close":
+                    await query.answer("Yêu cầu đã hết hạn hoặc không tồn tại.", show_alert=True)
+                    return
+                ok, cancel_msg = self.confirmation_manager.cancel(token, user_id, chat_id)
+                if not ok:
+                    await query.answer(cancel_msg, show_alert=True)
+                    return
+                await query.answer("Đã hủy.")
+                try:
+                    await query.edit_message_text("❌ *Đã hủy thao tác đóng hold UNCONFIRMED.*", parse_mode="Markdown")
+                except Exception:
+                    pass
+                return
+            if await self._reject_if_pilot_read_only(update):
+                return
+            valid, conf, reason = self.confirmation_manager.validate_and_consume(
+                token, user_id, chat_id, expected_action="unconfirmed_close"
+            )
+            if not valid or conf is None:
+                await query.answer(reason, show_alert=True)
+                return
+            if not await self._check_permission(update, Role.OWNER, refresh_session=False, action="unconf_close_dispatch"):
+                return
+            cfg = self._get_config()
+            data_dir = get_data_dir(cfg, account_name=self.account_name)
+            if RunLock(data_dir).is_active() or self._sender_lock.locked():
+                await query.answer("Không thể đóng khi tiến trình gửi đang chạy (send.lock).", show_alert=True)
+                return
+            from daily_streak.live_observer import AttemptStore
+            from daily_streak.schedule import schedule_from_config
+            from daily_streak.unconfirmed_resolution import UnconfirmedResolutionStore, UnconfirmedStoreError
+
+            attempt_id = str(conf.metadata.get("attempt_id") or conf.target or "").strip()
+            att = AttemptStore(data_dir).load(attempt_id)
+            if att is None:
+                await query.answer("Không tìm thấy attempt.", show_alert=True)
+                return
+            sched = schedule_from_config(cfg)
+            now_dt = self.now_provider()
+            local_now = now_dt.astimezone(sched.timezone) if now_dt.tzinfo else now_dt.replace(tzinfo=timezone.utc).astimezone(sched.timezone)
+            try:
+                UnconfirmedResolutionStore(data_dir, now_provider=self.now_provider).close_without_retry(
+                    att,
+                    actor_id=int(user_id),
+                    logical_date=local_now.strftime("%Y-%m-%d"),
+                    reason="owner_closed_without_retry",
+                )
+            except (UnconfirmedStoreError, ValueError) as exc:
+                await query.answer(f"Từ chối đóng hold: {exc}", show_alert=True)
+                return
+            await query.answer("Đã đóng hold (MANUALLY_CLOSED_UNKNOWN).")
+            text, markup = await self.router.render_unconfirmed_detail(attempt_id)
+            try:
+                await query.edit_message_text(f"🗂 *Đã đóng hold (`MANUALLY_CLOSED_UNKNOWN`).*\n\n{text}", reply_markup=markup, parse_mode="Markdown")
+            except Exception:
+                pass
+            return
+
+        if data.startswith("unconf_retry_preview:"):
+            if not await self._check_permission(update, Role.OWNER, refresh_session=False, action="unconf_retry_preview"):
+                return
+            if await self._reject_if_pilot_read_only(update):
+                return
+            attempt_id = data.split(":", 1)[1].strip()
+            cfg = self._get_config()
+            data_dir = get_data_dir(cfg, account_name=self.account_name)
+            from daily_streak.live_observer import AttemptStore
+            from daily_streak.unconfirmed_resolution import (
+                RESOLVED_DISPOSITIONS,
+                UnconfirmedResolutionStore,
+                UnconfirmedStoreError,
+            )
+
+            att = AttemptStore(data_dir).load(attempt_id)
+            if att is None:
+                await query.answer("Không tìm thấy attempt.", show_alert=True)
+                return
+            try:
+                existing = UnconfirmedResolutionStore(data_dir, now_provider=self.now_provider).get(attempt_id, strict=True)
+            except UnconfirmedStoreError as exc:
+                await query.answer(f"Lỗi resolution store (fail-closed): {exc}", show_alert=True)
+                return
+            if existing and (existing.disposition in RESOLVED_DISPOSITIONS or existing.retry_auth_consumed):
+                await query.answer("Attempt đã xử lý hoặc đã sử dụng quyền retry 1 lần.", show_alert=True)
+                return
+            rec_uid = str(att.recipient_uid or "").strip()
+            if not rec_uid.isdigit() or int(rec_uid) <= 0:
+                await query.answer("Attempt thiếu UID số hợp lệ; từ chối cấp quyền retry.", show_alert=True)
+                return
+            conf = self.confirmation_manager.create(
+                "unconfirmed_retry",
+                user_id,
+                chat_id,
+                target=attempt_id,
+                ttl_seconds=CONFIRMATION_EXPIRATION_SECONDS,
+                metadata={
+                    "attempt_id": attempt_id,
+                    "recipient_uid": str(int(rec_uid)),
+                    "recipient_username": str(att.recipient_username or "").strip(),
+                },
+            )
+            await query.answer("Đọc kỹ cảnh báo gửi trùng trước khi xác nhận.")
+            text = (
+                "⚠️ *CẢNH BÁO GỬI TRÙNG (DUPLICATE-DELIVERY WARNING)*\n\n"
+                f"• *Attempt gốc:* `{sanitize_telegram_code(attempt_id)}` (`UNCONFIRMED`)\n"
+                f"• *Recipient:* `@{sanitize_telegram_code(str(att.recipient_username or 'unknown'))}` (UID: `{sanitize_telegram_code(str(int(rec_uid)))}`)\n"
+                "• Tin nhắn trước đó **có thể đã được gửi tới TikTok**.\n"
+                "• Hệ thống sẽ đối soát lại 1 lần ngay trước khi gửi; nếu có bằng chứng đã gửi sẽ tự hủy retry.\n"
+                "• Chỉ được phép **ĐÚNG 1 LẦN** retry liên kết attempt gốc; nếu lại `UNCONFIRMED`, sẽ không retry tự động.\n\n"
+                "⏳ *Token xác nhận dùng 1 lần, hết hạn sau 60 giây.*"
+            )
+            try:
+                await query.edit_message_text(text, reply_markup=unconfirmed_confirm_keyboard("unconf_retry", conf.token), parse_mode="Markdown")
+            except Exception:
+                pass
+            return
+
+        if data.startswith(("unconf_retry_confirm:", "unconf_retry_cancel:")):
+            action, token = data.split(":", 1)
+            if not await self._check_permission(update, Role.OWNER, refresh_session=False, action=action):
+                return
+            if action == "unconf_retry_cancel":
+                conf = self._confirmations.get(token)
+                if not conf or conf.consumed or conf.is_expired() or conf.action != "unconfirmed_retry":
+                    await query.answer("Yêu cầu đã hết hạn hoặc không tồn tại.", show_alert=True)
+                    return
+                ok, cancel_msg = self.confirmation_manager.cancel(token, user_id, chat_id)
+                if not ok:
+                    await query.answer(cancel_msg, show_alert=True)
+                    return
+                await query.answer("Đã hủy.")
+                try:
+                    await query.edit_message_text("❌ *Đã hủy cấp quyền retry 1 lần.*", parse_mode="Markdown")
+                except Exception:
+                    pass
+                return
+            if await self._reject_if_pilot_read_only(update):
+                return
+            valid, conf, reason = self.confirmation_manager.validate_and_consume(
+                token, user_id, chat_id, expected_action="unconfirmed_retry"
+            )
+            if not valid or conf is None:
+                await query.answer(reason, show_alert=True)
+                return
+            if not await self._check_permission(update, Role.OWNER, refresh_session=False, action="unconf_retry_dispatch"):
+                return
+
+            attempt_id = str(conf.metadata.get("attempt_id") or conf.target or "").strip()
+            bound_uid = str(conf.metadata.get("recipient_uid") or "").strip()
+            bound_user = str(conf.metadata.get("recipient_username") or "").strip()
+            cfg = self._get_config()
+            data_dir = get_data_dir(cfg, account_name=self.account_name)
+            if RunLock(data_dir).is_active() or self._sender_lock.locked():
+                await query.answer("Tiến trình gửi khác đang chạy (send.lock); từ chối retry.", show_alert=True)
+                return
+            if PauseStore(data_dir).is_paused():
+                await query.answer("Hệ thống đang tạm dừng (/pause); từ chối retry.", show_alert=True)
+                return
+
+            from daily_streak.live_observer import AttemptStore
+            from daily_streak.unconfirmed_resolution import UnconfirmedResolutionStore, UnconfirmedStoreError
+
+            att_store = AttemptStore(data_dir)
+            att = att_store.load(attempt_id)
+            if att is None or str(att.recipient_uid or "").strip() != bound_uid:
+                await query.answer("Attempt không khớp UID đã khóa; từ chối retry.", show_alert=True)
+                return
+
+            # Mandatory pre-dispatch read-only reconciliation
+            recon = await self._run_read_only_reconcile(cfg, att)
+            res_store = UnconfirmedResolutionStore(data_dir, now_provider=self.now_provider)
+            if str(recon.get("outcome") or "").strip().lower() == "verified":
+                evidence = str(recon.get("evidence") or "positive_dm_evidence")
+                try:
+                    res_store.record_reconciled_verified(att, actor_id=int(user_id), evidence=evidence, reason="pre_retry_reconcile_aborted_retry")
+                except UnconfirmedStoreError as exc:
+                    await query.answer(f"Lỗi resolution store: {exc}", show_alert=True)
+                    return
+                await query.answer("Phát hiện đã gửi! Tự động hủy retry và đánh dấu VERIFIED.")
+                text, markup = await self.router.render_unconfirmed_detail(attempt_id, reconciliation_note=f"ABORTED RETRY — VERIFIED: {evidence}")
+                try:
+                    await query.edit_message_text(f"✅ *Đã hủy retry vì tìm thấy bằng chứng đã gửi (`VERIFIED`).*\n\n{text}", reply_markup=markup, parse_mode="Markdown")
+                except Exception:
+                    pass
+                return
+
+            if self._sender_lock.locked():
+                await query.answer("Sender lock đang bận.", show_alert=True)
+                return
+
+            async with self._sender_lock:
+                if RunLock(data_dir).is_active() or PauseStore(data_dir).is_paused():
+                    await query.answer("Trạng thái khóa/pause thay đổi; từ chối retry.", show_alert=True)
+                    return
+                try:
+                    res_store.authorize_and_consume_one_retry(att, actor_id=int(user_id), reason="owner_authorized_single_retry")
+                except (UnconfirmedStoreError, ValueError) as exc:
+                    await query.answer(f"Từ chối retry: {exc}", show_alert=True)
+                    return
+
+                await query.answer("Đã xác nhận! Đang thực hiện đúng 1 lần retry...")
+                prior_ids = {a.attempt_id for a in att_store.load_all()}
+                cancel_tok = ThreadSafeCancellationToken()
+                self.router.active_cancellation_token = cancel_tok
+                try:
+                    sender = self.sender_factory(
+                        cfg,
+                        config_path=self.config_path,
+                        config_loader=self.config_loader,
+                        account_name=self.account_name,
+                        now_provider=self.now_provider,
+                    )
+                    summary = await sender.send_daily_links(
+                        force=True,
+                        override_unresolved=True,
+                        target_recipient=bound_user,
+                        cancellation_token=cancel_tok,
+                        expected_recipient_uid=bound_uid,
+                        retry_mode=False,
+                        linked_attempt_id=attempt_id,
+                    )
+                except Exception as exc:
+                    try:
+                        await query.edit_message_text(
+                            f"❌ *Retry 1 lần cho `{sanitize_telegram_code(attempt_id)}` gặp lỗi:*\n`{sanitize_telegram_code(exc)}`\n"
+                            "_(Quyền retry đã được tiêu thụ; không tự động retry lại.)_",
+                            parse_mode="Markdown",
+                        )
+                    except Exception:
+                        pass
+                    return
+                finally:
+                    self.router.active_cancellation_token = None
+
+                new_atts = [a for a in att_store.load_all() if a.attempt_id not in prior_ids]
+                new_aid = new_atts[-1].attempt_id if new_atts else ""
+                result_status = summary.results[0].status.value if summary.results else (summary.setup_error or "unknown")
+                if new_aid:
+                    try:
+                        res_store.link_retry_attempt(attempt_id, new_aid, new_status=str(result_status), actor_id=int(user_id))
+                    except Exception:
+                        pass
+                try:
+                    await query.edit_message_text(
+                        f"🔁 *Kết quả Retry 1 lần cho `{sanitize_telegram_code(attempt_id)}`*\n\n"
+                        f"• *Trạng thái mới:* `{sanitize_telegram_code(str(result_status))}`\n"
+                        f"• *Attempt mới liên kết:* `{sanitize_telegram_code(new_aid or 'N/A')}`\n"
+                        "• *Bản ghi gốc:* giữ nguyên `UNCONFIRMED`.\n"
+                        "• *Quyền retry:* `ĐÃ SỬ DỤNG` (không tự động retry tiếp nếu lại `UNCONFIRMED`).",
+                        parse_mode="Markdown",
+                    )
+                except Exception:
+                    pass
+            return
+
         if data == "noop":
             await query.answer()
             return
@@ -2285,6 +2797,8 @@ class TelegramControllerV2:
         app.add_handler(CommandHandler(["failed"], self.handle_failed))
         app.add_handler(CommandHandler(["recipients"], self.handle_recipients))
         app.add_handler(CommandHandler(["videos"], self.handle_videos))
+        app.add_handler(CommandHandler(["video_health"], self.handle_video_health))
+        app.add_handler(CommandHandler(["unconfirmed"], self.handle_unconfirmed))
         app.add_handler(CommandHandler(["streaks"], self.handle_streaks))
         app.add_handler(CommandHandler(["logs"], self.handle_logs))
         app.add_handler(CommandHandler(["backup"], self.handle_backup))
@@ -2311,6 +2825,7 @@ class TelegramControllerV2:
             app.add_handler(MessageHandler(filters.Regex(r"^/cancel-run"), self.handle_cancel_run))
             app.add_handler(MessageHandler(filters.Regex(r"^/add-owner(?:@\S+)?(?:\s|$)"), self.handle_add_owner))
             app.add_handler(MessageHandler(filters.Regex(r"^/remove-owner(?:@\S+)?(?:\s|$)"), self.handle_remove_owner))
+            app.add_handler(MessageHandler(filters.Regex(r"^/video-health(?:@\S+)?(?:\s|$)"), self.handle_video_health))
         except Exception:
             pass
 
