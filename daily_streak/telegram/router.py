@@ -1503,6 +1503,206 @@ class TelegramRouter:
             unconfirmed_resolve_keyboard(clean_id),
         )
 
+    async def render_unconfirmed_manage_menu(self) -> tuple[str, Any]:
+        """Render top-level UNCONFIRMED management menu (individual, video group, ALL)."""
+        from daily_streak.telegram.keyboards import unconfirmed_manage_menu_keyboard
+        from daily_streak.unconfirmed_resolution import (
+            UnconfirmedStoreError,
+            list_active_unconfirmed,
+        )
+
+        try:
+            active = list_active_unconfirmed(self._get_data_dir(), strict=True)
+        except UnconfirmedStoreError as exc:
+            return (
+                "⛔ *Lỗi đọc trạng thái UNCONFIRMED (Fail-Closed)*\n\n"
+                f"`{sanitize_telegram_code(exc)}`",
+                back_to_main_keyboard(),
+            )
+        lines = [
+            "🛠 *UNCONFIRMED MANAGEMENT*\n",
+            f"• *Tổng hold đang mở (mọi trang):* `{len(active)}`",
+            "",
+            "1. Individual attempts — Xem & xử lý từng attempt",
+            "2. Group by video — Gom nhóm theo canonical Video ID",
+            "3. ALL UNCONFIRMED — Xử lý toàn bộ (cảnh báo & xác nhận 2 bước)",
+            "\n_Không hỗ trợ bulk retry. `AUTHORIZE ONE RETRY` chỉ dành cho từng attempt riêng lẻ._",
+        ]
+        return "\n".join(lines), unconfirmed_manage_menu_keyboard()
+
+    async def render_unconfirmed_video_groups(self) -> tuple[str, Any]:
+        """Render UNCONFIRMED grouped across ALL pages by canonical video identity."""
+        from daily_streak.telegram.keyboards import unconfirmed_video_groups_keyboard
+        from daily_streak.unconfirmed_resolution import (
+            UnconfirmedStoreError,
+            group_active_unconfirmed_by_video,
+        )
+
+        try:
+            groups = group_active_unconfirmed_by_video(self._get_data_dir(), strict=True)
+        except UnconfirmedStoreError as exc:
+            return (
+                "⛔ *Lỗi đọc trạng thái UNCONFIRMED (Fail-Closed)*\n\n"
+                f"`{sanitize_telegram_code(exc)}`",
+                back_to_main_keyboard(),
+            )
+        if not groups:
+            return (
+                "✅ *UNCONFIRMED BY VIDEO*\n\nKhông có hold `UNCONFIRMED` nào đang mở.",
+                back_to_main_keyboard(),
+            )
+        total = sum(len(g.attempt_ids) for g in groups)
+        lines = [
+            f"🎬 *UNCONFIRMED BY VIDEO* (Tổng: `{total}` attempts)\n",
+        ]
+        for grp in groups:
+            rec_count = len(grp.recipient_uids)
+            lines.append(
+                f"• *{sanitize_telegram_code(grp.display_label)}* — `{len(grp.attempt_ids)}` attempts (`{rec_count}` recipients)"
+            )
+        return "\n".join(lines), unconfirmed_video_groups_keyboard(groups)
+
+    async def render_unconfirmed_group_detail(
+        self,
+        group_key: str,
+        *,
+        role: Role = Role.VIEWER,
+    ) -> tuple[str, Any]:
+        """Render details and Owner actions for one video group."""
+        from daily_streak.telegram.keyboards import unconfirmed_group_detail_keyboard
+        from daily_streak.unconfirmed_resolution import (
+            UnconfirmedStoreError,
+            group_active_unconfirmed_by_video,
+        )
+
+        clean_key = str(group_key or "").strip()
+        try:
+            groups = group_active_unconfirmed_by_video(self._get_data_dir(), strict=True)
+        except UnconfirmedStoreError as exc:
+            return (
+                "⛔ *Lỗi đọc trạng thái UNCONFIRMED (Fail-Closed)*\n\n"
+                f"`{sanitize_telegram_code(exc)}`",
+                back_to_main_keyboard(),
+            )
+        target = next((g for g in groups if g.group_key == clean_key), None)
+        if target is None:
+            return (
+                f"ℹ️ Nhóm video `{sanitize_telegram_code(clean_key)}` không còn attempt `UNCONFIRMED` nào.",
+                unconfirmed_group_detail_keyboard(clean_key, can_mutate=False),
+            )
+        lines = [
+            f"🎬 *Chi tiết Nhóm: {sanitize_telegram_code(target.display_label)}*\n",
+            f"• *Canonical ID:* `{sanitize_telegram_code(target.canonical_video_id or 'UNKNOWN')}`",
+        ]
+        if target.video_urls:
+            lines.append(f"• *URL:* `{sanitize_telegram_code(target.video_urls[0])}`")
+        lines.extend([
+            f"• *Số attempt UNCONFIRMED:* `{len(target.attempt_ids)}`",
+            f"• *Số recipient bị ảnh hưởng:* `{len(target.recipient_uids)}`",
+            "\n*Danh sách Attempt (tối đa 10 đầu):*",
+        ])
+        for att in target.attempts[:10]:
+            aid = sanitize_telegram_code(str(getattr(att, "attempt_id", "")))
+            ts = sanitize_telegram_code(str(getattr(att, "finished_at", None) or getattr(att, "started_at", "") or "N/A")[:19])
+            reason = sanitize_telegram_code(str(getattr(att, "error_classification", None) or getattr(att, "error_message", None) or "UNCONFIRMED")[:60])
+            lines.append(f"• `{aid}` (`{ts}`) — `{reason}`")
+        if len(target.attempts) > 10:
+            lines.append(f"_… và {len(target.attempts) - 10} attempt khác (xem VIEW ATTEMPTS)._")
+        if target.excluded_reasons:
+            lines.append("\n*Đã loại trừ:* " + ", ".join(sanitize_telegram_code(r) for r in target.excluded_reasons))
+        lines.append("\n_Lưu ý: Không hỗ trợ bulk retry cho nhóm video._")
+        return "\n".join(lines), unconfirmed_group_detail_keyboard(target.group_key, can_mutate=(role >= Role.OWNER))
+
+    async def render_unconfirmed_group_attempts(
+        self,
+        group_key: str,
+        page: int = 1,
+        page_size: int = 5,
+    ) -> tuple[str, Any]:
+        """Render paginated attempt list inside a single video group."""
+        from daily_streak.telegram.keyboards import unconfirmed_group_attempts_keyboard
+        from daily_streak.unconfirmed_resolution import (
+            UnconfirmedStoreError,
+            group_active_unconfirmed_by_video,
+        )
+
+        clean_key = str(group_key or "").strip()
+        try:
+            groups = group_active_unconfirmed_by_video(self._get_data_dir(), strict=True)
+        except UnconfirmedStoreError as exc:
+            return (
+                "⛔ *Lỗi đọc trạng thái UNCONFIRMED (Fail-Closed)*\n\n"
+                f"`{sanitize_telegram_code(exc)}`",
+                back_to_main_keyboard(),
+            )
+        target = next((g for g in groups if g.group_key == clean_key), None)
+        if target is None or not target.attempts:
+            return (
+                f"ℹ️ Nhóm video `{sanitize_telegram_code(clean_key)}` không còn attempt `UNCONFIRMED`.",
+                unconfirmed_group_attempts_keyboard(clean_key, 1, 1),
+            )
+        total = len(target.attempts)
+        total_pages = max(1, (total + page_size - 1) // page_size)
+        cur_page = max(1, min(int(page), total_pages))
+        start = (cur_page - 1) * page_size
+        slice_items = target.attempts[start : start + page_size]
+        lines = [
+            f"📋 *{sanitize_telegram_code(target.display_label)} (Trang {cur_page}/{total_pages} — Tổng: {total})*\n"
+        ]
+        for idx, att in enumerate(slice_items, start=start + 1):
+            aid = sanitize_telegram_code(str(getattr(att, "attempt_id", "")))
+            uname = sanitize_telegram_code(str(getattr(att, "recipient_username", "") or "unknown"))
+            uid = sanitize_telegram_code(str(getattr(att, "recipient_uid", "") or "N/A"))
+            ts = sanitize_telegram_code(str(getattr(att, "finished_at", None) or getattr(att, "started_at", "") or "N/A")[:19])
+            lines.append(f"{idx}. `@{uname}` (UID: `{uid}`) — `{aid}` (`{ts}`)")
+        return "\n".join(lines), unconfirmed_group_attempts_keyboard(target.group_key, cur_page, total_pages)
+
+    async def render_unconfirmed_all_preview(
+        self,
+        *,
+        token: str | None = None,
+        role: Role = Role.VIEWER,
+    ) -> tuple[str, Any]:
+        """Render read-only warning preview covering ALL UNCONFIRMED attempts across every page."""
+        from daily_streak.telegram.keyboards import unconfirmed_all_preview_keyboard
+        from daily_streak.unconfirmed_resolution import (
+            UnconfirmedStoreError,
+            group_active_unconfirmed_by_video,
+        )
+
+        try:
+            groups = group_active_unconfirmed_by_video(self._get_data_dir(), strict=True)
+        except UnconfirmedStoreError as exc:
+            return (
+                "⛔ *Lỗi đọc trạng thái UNCONFIRMED (Fail-Closed)*\n\n"
+                f"`{sanitize_telegram_code(exc)}`",
+                back_to_main_keyboard(),
+            )
+        total = sum(len(g.attempt_ids) for g in groups)
+        if total == 0:
+            return (
+                "✅ *ALL UNCONFIRMED*\n\nKhông có hold `UNCONFIRMED` nào đang mở.",
+                unconfirmed_all_preview_keyboard(None, can_mutate=False),
+            )
+        lines = [
+            "⚠️ *WARNING — BULK UNCONFIRMED ACTION*\n",
+            "You are about to manage *ALL UNCONFIRMED* attempts.",
+            f"\n*Total affected attempts:* `{total}`",
+        ]
+        for grp in groups:
+            lines.append(f"• {sanitize_telegram_code(grp.display_label)}: `{len(grp.attempt_ids)}`")
+        lines.extend([
+            "\nThis operation covers *ALL pages*.",
+            "\n*Important:*",
+            "• `UNCONFIRMED` does not prove delivery or non-delivery.",
+            "• Closing an attempt does not mean it was successfully sent.",
+            "• Closing an attempt does not mean it failed to send.",
+            "• Bulk closure does not authorize another send.",
+            "• The original attempt history will be preserved.",
+            "\nOnly the Owner can confirm this operation.",
+        ])
+        return "\n".join(lines), unconfirmed_all_preview_keyboard(token, can_mutate=(role >= Role.OWNER))
+
     async def render_failed(self) -> tuple[str, Any]:
         """Render grouped failed deliveries inspection with authoritative state filtering."""
         data_dir = self._get_data_dir()
@@ -1819,7 +2019,7 @@ class TelegramRouter:
             "• `/recipients` — Xem danh sách tài khoản nhận",
             "• `/videos` — Danh sách video trong kho & trạng thái sức khỏe",
             "• `/video-health` — Tổng quan sức khỏe video & lịch sử chuyển đổi",
-            "• `/unconfirmed` — Danh sách hold UNCONFIRMED (`stats`, `<attempt_id>`)",
+            "• `/unconfirmed` — Danh sách hold UNCONFIRMED (`stats`, `manage`, `groups`, `all`, `<attempt_id>`)",
             "• `/failed` — Xem danh sách các recipient bị lỗi",
             "• `/streaks` — Xem trạng thái streak TikTok đã lưu",
             "• `/next` — Lịch gửi tự động kế tiếp",
@@ -1847,6 +2047,7 @@ class TelegramRouter:
                 "• `/add-owner <user_id>` — Thêm Owner mới (xác nhận 2 bước)",
                 "• `/remove-owner <user_id>` — Gỡ Owner (bảo vệ Owner cuối cùng)",
                 "• `/unconfirmed resolve <attempt_id>` — Xử lý hold UNCONFIRMED (Reconcile / Đóng / Retry 1 lần)",
+                "• `/unconfirmed manage` — Quản lý hàng loạt theo nhóm video hoặc ALL (xác nhận 2 bước, không bulk retry)",
                 "• `/stop` — Tắt `daily-streak.timer`",
                 "• `/backup` — Tạo bản sao lưu cấu hình & dữ liệu",
             ])

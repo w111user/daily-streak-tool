@@ -220,7 +220,7 @@ def video_health_reset_confirm_keyboard(token: str) -> Any:
 
 
 def unconfirmed_list_keyboard(current_page: int, total_pages: int) -> Any:
-    """Pagination keyboard for /unconfirmed (read-only navigation; no bulk actions)."""
+    """Pagination keyboard for /unconfirmed with Manage UNCONFIRMED entry point."""
     keyboard: list[list[Any]] = []
     if total_pages > 1:
         nav: list[Any] = []
@@ -230,7 +230,92 @@ def unconfirmed_list_keyboard(current_page: int, total_pages: int) -> Any:
         if current_page < total_pages:
             nav.append(InlineKeyboardButton("Sau »", callback_data=f"unconf_page:{current_page + 1}"))
         keyboard.append(nav)
+    keyboard.append([InlineKeyboardButton("🛠 Manage UNCONFIRMED", callback_data="unconf_manage")])
     keyboard.append([InlineKeyboardButton("« Quay lại Menu chính", callback_data="menu:main")])
+    return InlineKeyboardMarkup(keyboard)
+
+
+def unconfirmed_manage_menu_keyboard() -> Any:
+    """Top-level UNCONFIRMED management menu (individual, by video, ALL)."""
+    keyboard = [
+        [InlineKeyboardButton("1️⃣ Individual attempts", callback_data="unconf_page:1")],
+        [InlineKeyboardButton("2️⃣ Group by video", callback_data="unconf_groups")],
+        [InlineKeyboardButton("3️⃣ ALL UNCONFIRMED", callback_data="unconf_all_preview")],
+        [InlineKeyboardButton("« Quay lại Menu chính", callback_data="menu:main")],
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+
+def unconfirmed_video_groups_keyboard(groups: list[Any]) -> Any:
+    """Video-group selection keyboard using stable canonical IDs."""
+    keyboard: list[list[Any]] = []
+    for grp in groups:
+        key = str(getattr(grp, "group_key", ""))
+        label = str(getattr(grp, "display_label", key))
+        count = len(getattr(grp, "attempt_ids", []))
+        btn_label = f"Manage Unknown ({count})" if key == "__UNKNOWN__" else f"Manage {label[-12:] if len(label) > 12 else label} ({count})"
+        keyboard.append([InlineKeyboardButton(btn_label, callback_data=f"unconf_grp:{key}")])
+    keyboard.append([InlineKeyboardButton("⚠️ ALL UNCONFIRMED", callback_data="unconf_all_preview")])
+    keyboard.append([InlineKeyboardButton("« Back", callback_data="unconf_manage")])
+    return InlineKeyboardMarkup(keyboard)
+
+
+def unconfirmed_group_detail_keyboard(group_key: str, *, can_mutate: bool = False) -> Any:
+    """Actions for one video group (NO bulk retry option)."""
+    keyboard: list[list[Any]] = []
+    if can_mutate:
+        keyboard.append([InlineKeyboardButton("🔍 RECONCILE GROUP", callback_data=f"unconf_grp_reconcile_preview:{group_key}")])
+        keyboard.append([InlineKeyboardButton("🗂 CLOSE WITHOUT RETRY — GROUP", callback_data=f"unconf_grp_close_preview:{group_key}")])
+    keyboard.append([InlineKeyboardButton("📋 VIEW ATTEMPTS", callback_data=f"unconf_grp_view:{group_key}:1")])
+    keyboard.append([InlineKeyboardButton("« BACK", callback_data="unconf_groups")])
+    return InlineKeyboardMarkup(keyboard)
+
+
+def unconfirmed_group_attempts_keyboard(group_key: str, current_page: int, total_pages: int) -> Any:
+    """Pagination keyboard for attempts inside one video group."""
+    keyboard: list[list[Any]] = []
+    if total_pages > 1:
+        nav: list[Any] = []
+        if current_page > 1:
+            nav.append(InlineKeyboardButton("« Trước", callback_data=f"unconf_grp_view:{group_key}:{current_page - 1}"))
+        nav.append(InlineKeyboardButton(f"Trang {current_page}/{total_pages}", callback_data="noop"))
+        if current_page < total_pages:
+            nav.append(InlineKeyboardButton("Sau »", callback_data=f"unconf_grp_view:{group_key}:{current_page + 1}"))
+        keyboard.append(nav)
+    keyboard.append([InlineKeyboardButton("« Back to Group", callback_data=f"unconf_grp:{group_key}")])
+    return InlineKeyboardMarkup(keyboard)
+
+
+def unconfirmed_all_preview_keyboard(token: str | None, *, can_mutate: bool = False) -> Any:
+    """Warning preview keyboard for ALL UNCONFIRMED."""
+    keyboard: list[list[Any]] = []
+    if can_mutate and token:
+        keyboard.append([InlineKeyboardButton("▶️ CONTINUE", callback_data=f"unconf_all_continue:{token}")])
+        keyboard.append([InlineKeyboardButton("❌ CANCEL", callback_data=f"unconf_all_cancel:{token}")])
+    else:
+        keyboard.append([InlineKeyboardButton("« BACK", callback_data="unconf_manage")])
+    return InlineKeyboardMarkup(keyboard)
+
+
+def unconfirmed_all_actions_keyboard(token: str) -> Any:
+    """Owner bulk action selection for ALL UNCONFIRMED (NO bulk retry)."""
+    keyboard = [
+        [InlineKeyboardButton("🔍 RECONCILE ALL", callback_data=f"unconf_all_reconcile_confirm:{token}")],
+        [InlineKeyboardButton("🗂 CLOSE WITHOUT RETRY — ALL", callback_data=f"unconf_all_close_phrase:{token}")],
+        [InlineKeyboardButton("❌ CANCEL", callback_data=f"unconf_all_cancel:{token}")],
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+
+def unconfirmed_bulk_confirm_keyboard(action_prefix: str, token: str) -> Any:
+    """Two-step confirmation keyboard for bulk group actions."""
+    label = "🔍 Xác nhận RECONCILE" if "reconcile" in action_prefix else "🗂 Xác nhận ĐÓNG (Không retry)"
+    keyboard = [
+        [
+            InlineKeyboardButton(label, callback_data=f"{action_prefix}_confirm:{token}"),
+            InlineKeyboardButton("❌ CANCEL", callback_data=f"{action_prefix}_cancel:{token}"),
+        ]
+    ]
     return InlineKeyboardMarkup(keyboard)
 
 

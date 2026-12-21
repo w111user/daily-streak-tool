@@ -39,6 +39,8 @@ from daily_streak.telegram.keyboards import (
     stop_confirm_keyboard,
     streaks_keyboard,
     video_health_reset_confirm_keyboard,
+    unconfirmed_all_actions_keyboard,
+    unconfirmed_bulk_confirm_keyboard,
     unconfirmed_confirm_keyboard,
 )
 from daily_streak.telegram.lock import ControllerLock
@@ -153,6 +155,7 @@ class TelegramControllerV2:
         self._staging_read_only = bool(staging_read_only)
         self._production_read_only_pilot = bool(production_read_only_pilot)
         self._sender_lock = asyncio.Lock()
+        self._bulk_op_lock = asyncio.Lock()
         self._streaks_refresh_lock = asyncio.Lock()
         self._streak_refresher = streak_refresher
         self._unconfirmed_reconciler = unconfirmed_reconciler
@@ -1372,7 +1375,7 @@ class TelegramControllerV2:
             return {"outcome": "inconclusive", "evidence": f"Lỗi đối soát read-only: {exc}"}
 
     async def handle_unconfirmed(self, update: Any, context: Any) -> None:
-        """Handle /unconfirmed [stats | <attempt_id> | resolve <attempt_id>]."""
+        """Handle /unconfirmed [stats | manage | groups | all | <attempt_id> | resolve <attempt_id>]."""
         args = list(getattr(context, "args", None) or [])
         msg = getattr(update, "effective_message", None) or getattr(update, "message", None)
         if msg is None:
@@ -1391,14 +1394,305 @@ class TelegramControllerV2:
 
         if not await self._check_permission(update, Role.VIEWER, refresh_session=False, action="cmd:unconfirmed"):
             return
+        _, actual_role, _ = self.auth_manager.is_authorized(update, Role.VIEWER, refresh_session=False)
         self._get_config()
-        if not args:
+        sub = str(args[0]).strip().lower() if args else ""
+        if not sub:
             text, markup = await self.router.render_unconfirmed_list(page=1)
-        elif str(args[0]).strip().lower() == "stats":
+        elif sub == "stats":
             text, markup = await self.router.render_unconfirmed_stats()
+        elif sub == "manage":
+            text, markup = await self.router.render_unconfirmed_manage_menu()
+        elif sub == "groups":
+            text, markup = await self.router.render_unconfirmed_video_groups()
+        elif sub == "all":
+            tok: str | None = None
+            if actual_role >= Role.OWNER:
+                uid, cid = self._extract_user_chat(update)
+                from daily_streak.unconfirmed_resolution import BulkScope, select_eligible_unconfirmed_for_scope
+
+                try:
+                    _, ids = select_eligible_unconfirmed_for_scope(
+                        get_data_dir(self._get_config(), account_name=self.account_name),
+                        scope=BulkScope.ALL,
+                        strict=True,
+                    )
+                    if ids:
+                        conf = self.confirmation_manager.create(
+                            "unconfirmed_all_preview",
+                            uid,
+                            cid,
+                            target="ALL",
+                            ttl_seconds=CONFIRMATION_EXPIRATION_SECONDS,
+                            metadata={"scope": "ALL", "attempt_ids": ids},
+                        )
+                        tok = conf.token
+                except Exception:
+                    tok = None
+            text, markup = await self.router.render_unconfirmed_all_preview(token=tok, role=actual_role)
         else:
             text, markup = await self.router.render_unconfirmed_detail(str(args[0]).strip())
         await msg.reply_text(text, reply_markup=markup, parse_mode="Markdown")
+
+    def _extract_user_chat(self, update: Any) -> tuple[int, str]:
+        user = getattr(update, "effective_user", None)
+        chat = getattr(update, "effective_chat", None)
+        uid = int(getattr(user, "id", 0) or 0)
+        cid = str(getattr(chat, "id", "") or "").strip()
+        return uid, cid
+
+    async def _execute_bulk_reconcile(
+        self,
+        *,
+        cfg: Mapping[str, Any],
+        user_id: int,
+        chat_id: str,
+        scope: Any,
+        video_key: str | None,
+        expected_ids: list[str],
+    ) -> tuple[bool, str]:
+        """Run read-only reconciliation over a locked, revalidated bulk attempt set."""
+        import secrets
+        from daily_streak.unconfirmed_resolution import (
+            BulkScope,
+            UnconfirmedResolutionStore,
+            UnconfirmedStoreError,
+            select_eligible_unconfirmed_for_scope,
+        )
+
+        data_dir = get_data_dir(cfg, account_name=self.account_name)
+        if RunLock(data_dir).is_active() or self._sender_lock.locked():
+            return False, "⚠️ Tiến trình gửi đang hoạt động (`send.lock`). Không thể đối soát hàng loạt lúc này."
+
+        op_id = f"bulk_recon_{secrets.token_hex(4)}"
+        expected_sorted = sorted({str(a).strip() for a in expected_ids if str(a).strip()})
+        res_store = UnconfirmedResolutionStore(data_dir, now_provider=self.now_provider)
+
+        async with self._bulk_op_lock:
+            if RunLock(data_dir).is_active() or self._sender_lock.locked():
+                return False, "⚠️ Tiến trình gửi đang hoạt động (`send.lock`). Đã hủy đối soát hàng loạt."
+            try:
+                attempts, current_sorted = select_eligible_unconfirmed_for_scope(
+                    data_dir,
+                    scope=scope,
+                    video_key=video_key,
+                    strict=True,
+                )
+            except UnconfirmedStoreError as exc:
+                return False, f"⛔ Lỗi đọc resolution store (Fail-Closed): `{sanitize_telegram_code(exc)}`"
+
+            if current_sorted != expected_sorted:
+                return (
+                    False,
+                    "⚠️ *Dữ liệu đã thay đổi sau khi xem trước — xác nhận cũ đã bị hủy.*\n\n"
+                    f"• Dự kiến: `{len(expected_sorted)}` | Hiện tại: `{len(current_sorted)}`\n"
+                    "Vui lòng mở lại preview và xác nhận trên danh sách mới.",
+                )
+
+            verified_count = 0
+            not_sent_count = 0
+            ambiguous_count = 0
+            failed_details: list[dict[str, str]] = []
+            reconciled_results: list[dict[str, str]] = []
+
+            for att in attempts:
+                aid = str(getattr(att, "attempt_id", "")).strip()
+                try:
+                    recon = await self._run_read_only_reconcile(cfg, att)
+                    outcome = str(recon.get("outcome") or "inconclusive").strip().lower()
+                    evidence = str(recon.get("evidence") or "")
+                    if outcome == "verified":
+                        res_store.record_reconciled_verified(att, actor_id=int(user_id), evidence=evidence, reason=f"bulk_reconcile:{op_id}")
+                        verified_count += 1
+                        reconciled_results.append({"attempt_id": aid, "outcome": "VERIFIED"})
+                    elif outcome == "confirmed_not_sent":
+                        res_store.record_reconciled_not_sent(att, actor_id=int(user_id), evidence=evidence, reason=f"bulk_reconcile:{op_id}")
+                        not_sent_count += 1
+                        reconciled_results.append({"attempt_id": aid, "outcome": "CONFIRMED_NOT_SENT"})
+                    else:
+                        res_store.record_reconciled_inconclusive(att, actor_id=int(user_id), evidence=evidence, reason=f"bulk_reconcile:{op_id}")
+                        ambiguous_count += 1
+                        reconciled_results.append({"attempt_id": aid, "outcome": "UNCONFIRMED"})
+                except Exception as exc:
+                    failed_details.append({"attempt_id": aid, "reason": str(exc)})
+                    reconciled_results.append({"attempt_id": aid, "outcome": "FAILED"})
+
+            res_store.record_bulk_audit_event(
+                operation_id=op_id,
+                actor_id=int(user_id),
+                chat_id=chat_id,
+                action="RECONCILE",
+                scope=scope.value if isinstance(scope, BulkScope) else str(scope),
+                canonical_video_id=video_key,
+                requested_count=len(expected_sorted),
+                processed_count=len(reconciled_results),
+                reconciled_results=reconciled_results,
+                failed_attempts=failed_details,
+                confirmation_result="confirmed",
+            )
+
+        lines = [
+            "🔍 *RECONCILIATION COMPLETE*\n",
+            f"• *Operation ID:* `{op_id}`",
+            f"• *Checked:* `{len(expected_sorted)}`",
+            f"• *Verified delivered:* `{verified_count}`",
+            f"• *Verified not sent:* `{not_sent_count}`",
+            f"• *Still ambiguous:* `{ambiguous_count}`",
+        ]
+        if failed_details:
+            lines.append(f"• *Failed:* `{len(failed_details)}`")
+            for item in failed_details[:5]:
+                lines.append(f"  - `{sanitize_telegram_code(item['attempt_id'])}`: `{sanitize_telegram_code(item['reason'][:60])}`")
+        lines.append("\nNo automatic retry performed.")
+        return True, "\n".join(lines)
+
+    async def _execute_bulk_close(
+        self,
+        *,
+        cfg: Mapping[str, Any],
+        user_id: int,
+        chat_id: str,
+        scope: Any,
+        video_key: str | None,
+        expected_ids: list[str],
+    ) -> tuple[bool, str]:
+        """Execute validated bulk CLOSE WITHOUT RETRY under lock with stale-set protection."""
+        import secrets
+        from daily_streak.schedule import schedule_from_config
+        from daily_streak.unconfirmed_resolution import (
+            StaleBulkSelectionError,
+            UnconfirmedResolutionStore,
+            UnconfirmedStoreError,
+            select_eligible_unconfirmed_for_scope,
+        )
+
+        data_dir = get_data_dir(cfg, account_name=self.account_name)
+        if RunLock(data_dir).is_active() or self._sender_lock.locked():
+            return False, "⚠️ Tiến trình gửi đang hoạt động (`send.lock`). Không thể đóng hàng loạt lúc này."
+
+        op_id = f"bulk_close_{secrets.token_hex(4)}"
+        sched = schedule_from_config(cfg)
+        now_dt = self.now_provider()
+        local_now = now_dt.astimezone(sched.timezone) if now_dt.tzinfo else now_dt.replace(tzinfo=timezone.utc).astimezone(sched.timezone)
+        res_store = UnconfirmedResolutionStore(data_dir, now_provider=self.now_provider)
+
+        async with self._bulk_op_lock:
+            if RunLock(data_dir).is_active() or self._sender_lock.locked():
+                return False, "⚠️ Tiến trình gửi đang hoạt động (`send.lock`). Đã hủy đóng hàng loạt."
+            try:
+                report = res_store.bulk_close_without_retry(
+                    expected_ids,
+                    actor_id=int(user_id),
+                    chat_id=chat_id,
+                    scope=scope,
+                    canonical_video_id=video_key,
+                    logical_date=local_now.strftime("%Y-%m-%d"),
+                    operation_id=op_id,
+                )
+            except StaleBulkSelectionError as exc:
+                try:
+                    _, cur_ids = select_eligible_unconfirmed_for_scope(data_dir, scope=scope, video_key=video_key, strict=True)
+                    cur_count = str(len(cur_ids))
+                except Exception:
+                    cur_count = "unknown"
+                return (
+                    False,
+                    "⚠️ *Dữ liệu đã thay đổi sau khi xem trước — xác nhận cũ đã bị hủy.*\n\n"
+                    f"• `{sanitize_telegram_code(exc)}`\n"
+                    f"• Số lượng hiện tại: `{cur_count}`\n"
+                    "Vui lòng tạo preview mới và xác nhận lại.",
+                )
+            except UnconfirmedStoreError as exc:
+                return False, f"⛔ Lỗi đọc resolution store (Fail-Closed): `{sanitize_telegram_code(exc)}`"
+
+        lines = [
+            "🗂 *BULK CLOSE SUMMARY*\n",
+            f"• *Operation ID:* `{report.operation_id}`",
+            f"• *Requested:* `{report.requested}`",
+            f"• *Closed:* `{report.closed}`",
+            f"• *Skipped:* `{report.skipped}`",
+            f"• *Failed:* `{report.failed}`",
+        ]
+        if report.skipped_details:
+            lines.append("\n*Skipped:*")
+            for item in report.skipped_details[:5]:
+                lines.append(f"• `{sanitize_telegram_code(item['attempt_id'])}`: `{sanitize_telegram_code(item['reason'][:60])}`")
+        if report.failed_details:
+            lines.append("\n*Failed:*")
+            for item in report.failed_details[:5]:
+                lines.append(f"• `{sanitize_telegram_code(item['attempt_id'])}`: `{sanitize_telegram_code(item['reason'][:60])}`")
+        lines.extend([
+            "\nThe original attempt history has been preserved.",
+            "No messages were sent.",
+        ])
+        return True, "\n".join(lines)
+
+    async def handle_bulk_close_all_phrase(self, update: Any, context: Any) -> None:
+        """Handle explicit final text confirmation 'CLOSE ALL <N>' for ALL bulk closure."""
+        msg = getattr(update, "effective_message", None) or getattr(update, "message", None)
+        if msg is None:
+            return
+        raw_text = str(getattr(msg, "text", "") or "").strip()
+        if not raw_text:
+            return
+        user_id, chat_id = self._extract_user_chat(update)
+        if not user_id or not chat_id:
+            return
+
+        # Find any active pending CLOSE ALL phrase token for this (user_id, chat_id)
+        self.confirmation_manager.cleanup_expired()
+        pending_tok: str | None = None
+        for tok, conf in list(self._confirmations.items()):
+            if (
+                conf.action == "unconfirmed_all_close_phrase"
+                and not conf.consumed
+                and not conf.is_expired()
+                and conf.user_id == user_id
+                and conf.chat_id == chat_id
+            ):
+                pending_tok = tok
+                break
+        if pending_tok is None:
+            return  # Normal chat message — ignore silently
+
+        if not await self._check_permission(update, Role.OWNER, refresh_session=False, action="unconf_all_close_phrase_submit"):
+            return
+        if await self._reject_if_pilot_read_only(update):
+            return
+
+        conf = self._confirmations.get(pending_tok)
+        if conf is None or conf.consumed or conf.is_expired():
+            await msg.reply_text("⏳ Xác nhận `CLOSE ALL` đã hết hạn. Vui lòng tạo preview mới.", parse_mode="Markdown")
+            return
+        expected_phrase = str(conf.metadata.get("expected_phrase") or "")
+        if raw_text != expected_phrase:
+            await msg.reply_text(
+                f"❌ Cụm xác nhận không khớp. Vui lòng nhập chính xác:\n\n`{sanitize_telegram_code(expected_phrase)}`",
+                parse_mode="Markdown",
+            )
+            return
+
+        valid, consumed_conf, reason = self.confirmation_manager.validate_and_consume(
+            pending_tok, user_id, chat_id, expected_action="unconfirmed_all_close_phrase"
+        )
+        if not valid or consumed_conf is None:
+            await msg.reply_text(f"⛔ {sanitize_telegram_code(reason)}", parse_mode="Markdown")
+            return
+        if not await self._check_permission(update, Role.OWNER, refresh_session=False, action="unconf_all_close_dispatch"):
+            return
+
+        from daily_streak.unconfirmed_resolution import BulkScope
+
+        expected_ids = list(consumed_conf.metadata.get("attempt_ids") or [])
+        _, summary_text = await self._execute_bulk_close(
+            cfg=self._get_config(),
+            user_id=user_id,
+            chat_id=chat_id,
+            scope=BulkScope.ALL,
+            video_key=None,
+            expected_ids=expected_ids,
+        )
+        await msg.reply_text(summary_text, parse_mode="Markdown")
 
     # -------------------------------------------------------------------------
     # Callback Query Router
@@ -2448,6 +2742,349 @@ class TelegramControllerV2:
                     pass
             return
 
+        # 11. V2.6 Bulk UNCONFIRMED Management Callbacks (Grouping + ALL)
+        if data == "unconf_manage":
+            self._get_config()
+            text, markup = await self.router.render_unconfirmed_manage_menu()
+            await query.answer()
+            try:
+                await query.edit_message_text(text, reply_markup=markup, parse_mode="Markdown")
+            except Exception:
+                pass
+            return
+
+        if data == "unconf_groups":
+            self._get_config()
+            text, markup = await self.router.render_unconfirmed_video_groups()
+            await query.answer()
+            try:
+                await query.edit_message_text(text, reply_markup=markup, parse_mode="Markdown")
+            except Exception:
+                pass
+            return
+
+        if data.startswith("unconf_grp:"):
+            gkey = data.split(":", 1)[1].strip()
+            _, actual_role, _ = self.auth_manager.is_authorized(update, Role.VIEWER, refresh_session=False)
+            self._get_config()
+            text, markup = await self.router.render_unconfirmed_group_detail(gkey, role=actual_role)
+            await query.answer()
+            try:
+                await query.edit_message_text(text, reply_markup=markup, parse_mode="Markdown")
+            except Exception:
+                pass
+            return
+
+        if data.startswith("unconf_grp_view:"):
+            rest = data.split(":", 1)[1]
+            if ":" in rest:
+                gkey, page_str = rest.rsplit(":", 1)
+                try:
+                    page = int(page_str)
+                except ValueError:
+                    page = 1
+            else:
+                gkey, page = rest, 1
+            self._get_config()
+            text, markup = await self.router.render_unconfirmed_group_attempts(gkey.strip(), page=page)
+            await query.answer()
+            try:
+                await query.edit_message_text(text, reply_markup=markup, parse_mode="Markdown")
+            except Exception:
+                pass
+            return
+
+        if data == "unconf_all_preview":
+            _, actual_role, _ = self.auth_manager.is_authorized(update, Role.VIEWER, refresh_session=False)
+            cfg = self._get_config()
+            tok = None
+            if actual_role >= Role.OWNER:
+                from daily_streak.unconfirmed_resolution import BulkScope, UnconfirmedStoreError, select_eligible_unconfirmed_for_scope
+
+                try:
+                    _, ids = select_eligible_unconfirmed_for_scope(
+                        get_data_dir(cfg, account_name=self.account_name),
+                        scope=BulkScope.ALL,
+                        strict=True,
+                    )
+                    if ids:
+                        conf = self.confirmation_manager.create(
+                            "unconfirmed_all_preview",
+                            user_id,
+                            chat_id,
+                            target="ALL",
+                            ttl_seconds=CONFIRMATION_EXPIRATION_SECONDS,
+                            metadata={"scope": "ALL", "attempt_ids": ids},
+                        )
+                        tok = conf.token
+                except UnconfirmedStoreError:
+                    tok = None
+            text, markup = await self.router.render_unconfirmed_all_preview(token=tok, role=actual_role)
+            await query.answer()
+            try:
+                await query.edit_message_text(text, reply_markup=markup, parse_mode="Markdown")
+            except Exception:
+                pass
+            return
+
+        if data.startswith("unconf_grp_reconcile_preview:") or data.startswith("unconf_grp_close_preview:"):
+            is_close = data.startswith("unconf_grp_close_preview:")
+            perm_action = "unconf_grp_close_preview" if is_close else "unconf_grp_reconcile_preview"
+            if not await self._check_permission(update, Role.OWNER, refresh_session=False, action=perm_action):
+                return
+            if await self._reject_if_pilot_read_only(update):
+                return
+            gkey = data.split(":", 1)[1].strip()
+            cfg = self._get_config()
+            data_dir = get_data_dir(cfg, account_name=self.account_name)
+            from daily_streak.unconfirmed_resolution import BulkScope, UnconfirmedStoreError, select_eligible_unconfirmed_for_scope
+
+            try:
+                _, ids = select_eligible_unconfirmed_for_scope(data_dir, scope=BulkScope.VIDEO_GROUP, video_key=gkey, strict=True)
+            except UnconfirmedStoreError as exc:
+                await query.answer(f"Lỗi store (fail-closed): {exc}", show_alert=True)
+                return
+            if not ids:
+                await query.answer("Nhóm video không còn attempt UNCONFIRMED nào.", show_alert=True)
+                return
+            conf_action = "unconfirmed_group_close" if is_close else "unconfirmed_group_reconcile"
+            prefix = "unconf_grp_close" if is_close else "unconf_grp_reconcile"
+            conf = self.confirmation_manager.create(
+                conf_action,
+                user_id,
+                chat_id,
+                target=gkey,
+                ttl_seconds=CONFIRMATION_EXPIRATION_SECONDS,
+                metadata={"scope": "VIDEO_GROUP", "video_key": gkey, "attempt_ids": ids},
+            )
+            title = "CLOSE WITHOUT RETRY — GROUP" if is_close else "RECONCILE GROUP"
+            extra = (
+                "• Ghi nhận `MANUALLY_CLOSED_UNKNOWN` (bảo toàn lịch sử gốc `UNCONFIRMED`).\n• Không gửi lại và không cấp quyền retry.\n"
+                if is_close
+                else "• Đối soát read-only từng attempt; kết quả mơ hồ giữ nguyên `UNCONFIRMED`.\n• Không tự động retry.\n"
+            )
+            await query.answer("Vui lòng xác nhận thao tác nhóm video.")
+            try:
+                await query.edit_message_text(
+                    f"⚠️ *Xác nhận {title}*\n\n"
+                    f"• *Nhóm video:* `{sanitize_telegram_code(gkey)}`\n"
+                    f"• *Số attempt:* `{len(ids)}`\n"
+                    f"{extra}\n"
+                    "⏳ *Token dùng 1 lần, hết hạn sau 60 giây.*",
+                    reply_markup=unconfirmed_bulk_confirm_keyboard(prefix, conf.token),
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                pass
+            return
+
+        if data.startswith((
+            "unconf_grp_reconcile_confirm:",
+            "unconf_grp_reconcile_cancel:",
+            "unconf_grp_close_confirm:",
+            "unconf_grp_close_cancel:",
+        )):
+            action, token = data.split(":", 1)
+            if not await self._check_permission(update, Role.OWNER, refresh_session=False, action=action):
+                return
+            is_close = action.startswith("unconf_grp_close_")
+            expected_action = "unconfirmed_group_close" if is_close else "unconfirmed_group_reconcile"
+            if action.endswith("_cancel"):
+                conf = self._confirmations.get(token)
+                if not conf or conf.consumed or conf.is_expired() or conf.action != expected_action:
+                    await query.answer("Yêu cầu đã hết hạn hoặc không tồn tại.", show_alert=True)
+                    return
+                ok, cancel_msg = self.confirmation_manager.cancel(token, user_id, chat_id)
+                if not ok:
+                    await query.answer(cancel_msg, show_alert=True)
+                    return
+                await query.answer("Đã hủy.")
+                try:
+                    await query.edit_message_text("❌ *Đã hủy thao tác nhóm video.*", parse_mode="Markdown")
+                except Exception:
+                    pass
+                return
+            if await self._reject_if_pilot_read_only(update):
+                return
+            valid, conf, reason = self.confirmation_manager.validate_and_consume(
+                token, user_id, chat_id, expected_action=expected_action
+            )
+            if not valid or conf is None:
+                await query.answer(reason, show_alert=True)
+                return
+            if not await self._check_permission(update, Role.OWNER, refresh_session=False, action=f"{action}_dispatch"):
+                return
+            from daily_streak.unconfirmed_resolution import BulkScope
+
+            gkey = str(conf.metadata.get("video_key") or conf.target or "").strip()
+            expected_ids = list(conf.metadata.get("attempt_ids") or [])
+            cfg = self._get_config()
+            if is_close:
+                ok, summary_text = await self._execute_bulk_close(
+                    cfg=cfg, user_id=user_id, chat_id=chat_id, scope=BulkScope.VIDEO_GROUP, video_key=gkey, expected_ids=expected_ids
+                )
+            else:
+                ok, summary_text = await self._execute_bulk_reconcile(
+                    cfg=cfg, user_id=user_id, chat_id=chat_id, scope=BulkScope.VIDEO_GROUP, video_key=gkey, expected_ids=expected_ids
+                )
+            await query.answer("Hoàn tất." if ok else "Đã hủy do thay đổi hoặc khóa bận.", show_alert=(not ok))
+            try:
+                await query.edit_message_text(summary_text, parse_mode="Markdown")
+            except Exception:
+                pass
+            return
+
+        if data.startswith("unconf_all_cancel:"):
+            if not await self._check_permission(update, Role.OWNER, refresh_session=False, action="unconf_all_cancel"):
+                return
+            token = data.split(":", 1)[1].strip()
+            conf = self._confirmations.get(token)
+            if not conf or conf.consumed or conf.is_expired() or conf.action not in (
+                "unconfirmed_all_preview",
+                "unconfirmed_all_action",
+                "unconfirmed_all_close_phrase",
+            ):
+                await query.answer("Yêu cầu đã hết hạn hoặc không tồn tại.", show_alert=True)
+                return
+            ok, cancel_msg = self.confirmation_manager.cancel(token, user_id, chat_id)
+            if not ok:
+                await query.answer(cancel_msg, show_alert=True)
+                return
+            await query.answer("Đã hủy.")
+            try:
+                await query.edit_message_text("❌ *Đã hủy thao tác ALL UNCONFIRMED.*", parse_mode="Markdown")
+            except Exception:
+                pass
+            return
+
+        if data.startswith("unconf_all_continue:"):
+            if not await self._check_permission(update, Role.OWNER, refresh_session=False, action="unconf_all_continue"):
+                return
+            if await self._reject_if_pilot_read_only(update):
+                return
+            token = data.split(":", 1)[1].strip()
+            valid, conf, reason = self.confirmation_manager.validate_and_consume(
+                token, user_id, chat_id, expected_action="unconfirmed_all_preview"
+            )
+            if not valid or conf is None:
+                await query.answer(reason, show_alert=True)
+                return
+            from daily_streak.unconfirmed_resolution import BulkScope, UnconfirmedStoreError, select_eligible_unconfirmed_for_scope
+
+            cfg = self._get_config()
+            try:
+                _, current_ids = select_eligible_unconfirmed_for_scope(
+                    get_data_dir(cfg, account_name=self.account_name),
+                    scope=BulkScope.ALL,
+                    strict=True,
+                )
+            except UnconfirmedStoreError as exc:
+                await query.answer(f"Lỗi store (fail-closed): {exc}", show_alert=True)
+                return
+            prev_ids = sorted(conf.metadata.get("attempt_ids") or [])
+            if current_ids != prev_ids:
+                await query.answer("Dữ liệu đã thay đổi sau khi preview! Vui lòng mở lại.", show_alert=True)
+                return
+            action_conf = self.confirmation_manager.create(
+                "unconfirmed_all_action",
+                user_id,
+                chat_id,
+                target="ALL",
+                ttl_seconds=CONFIRMATION_EXPIRATION_SECONDS,
+                metadata={"scope": "ALL", "attempt_ids": current_ids},
+            )
+            await query.answer("Chọn hành động ALL.")
+            try:
+                await query.edit_message_text(
+                    f"⚙️ *SELECT BULK ACTION* (`{len(current_ids)}` UNCONFIRMED attempts across ALL pages)\n\n"
+                    "• Không có tùy chọn `AUTHORIZE ONE RETRY — ALL`.\n"
+                    "• Token xác nhận hết hạn sau 60 giây.",
+                    reply_markup=unconfirmed_all_actions_keyboard(action_conf.token),
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                pass
+            return
+
+        if data.startswith("unconf_all_reconcile_confirm:"):
+            if not await self._check_permission(update, Role.OWNER, refresh_session=False, action="unconf_all_reconcile_confirm"):
+                return
+            if await self._reject_if_pilot_read_only(update):
+                return
+            token = data.split(":", 1)[1].strip()
+            valid, conf, reason = self.confirmation_manager.validate_and_consume(
+                token, user_id, chat_id, expected_action="unconfirmed_all_action"
+            )
+            if not valid or conf is None:
+                await query.answer(reason, show_alert=True)
+                return
+            if not await self._check_permission(update, Role.OWNER, refresh_session=False, action="unconf_all_reconcile_dispatch"):
+                return
+            from daily_streak.unconfirmed_resolution import BulkScope
+
+            expected_ids = list(conf.metadata.get("attempt_ids") or [])
+            ok, summary_text = await self._execute_bulk_reconcile(
+                cfg=self._get_config(), user_id=user_id, chat_id=chat_id, scope=BulkScope.ALL, video_key=None, expected_ids=expected_ids
+            )
+            await query.answer("Hoàn tất." if ok else "Đã hủy do thay đổi hoặc khóa bận.", show_alert=(not ok))
+            try:
+                await query.edit_message_text(summary_text, parse_mode="Markdown")
+            except Exception:
+                pass
+            return
+
+        if data.startswith("unconf_all_close_phrase:"):
+            if not await self._check_permission(update, Role.OWNER, refresh_session=False, action="unconf_all_close_phrase"):
+                return
+            if await self._reject_if_pilot_read_only(update):
+                return
+            token = data.split(":", 1)[1].strip()
+            valid, conf, reason = self.confirmation_manager.validate_and_consume(
+                token, user_id, chat_id, expected_action="unconfirmed_all_action"
+            )
+            if not valid or conf is None:
+                await query.answer(reason, show_alert=True)
+                return
+            from daily_streak.unconfirmed_resolution import BulkScope, UnconfirmedStoreError, select_eligible_unconfirmed_for_scope
+
+            cfg = self._get_config()
+            try:
+                _, current_ids = select_eligible_unconfirmed_for_scope(
+                    get_data_dir(cfg, account_name=self.account_name),
+                    scope=BulkScope.ALL,
+                    strict=True,
+                )
+            except UnconfirmedStoreError as exc:
+                await query.answer(f"Lỗi store (fail-closed): {exc}", show_alert=True)
+                return
+            prev_ids = sorted(conf.metadata.get("attempt_ids") or [])
+            if current_ids != prev_ids:
+                await query.answer("Dữ liệu đã thay đổi sau khi preview! Vui lòng mở lại.", show_alert=True)
+                return
+            phrase = f"CLOSE ALL {len(current_ids)}"
+            phrase_conf = self.confirmation_manager.create(
+                "unconfirmed_all_close_phrase",
+                user_id,
+                chat_id,
+                target="ALL",
+                ttl_seconds=CONFIRMATION_EXPIRATION_SECONDS,
+                metadata={"scope": "ALL", "attempt_ids": current_ids, "expected_phrase": phrase},
+            )
+            await query.answer("Nhập cụm xác nhận cuối cùng.")
+            try:
+                await query.edit_message_text(
+                    f"⚠️ *FINAL CONFIRMATION — CLOSE ALL UNCONFIRMED*\n\n"
+                    f"To confirm, enter:\n\n`{phrase}`\n\n"
+                    "• Original `UNCONFIRMED` history will be preserved.\n"
+                    "• No messages will be sent and no retry authorization will be created.\n"
+                    "⏳ *Expires in 60 seconds.*",
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                pass
+            _ = phrase_conf
+            return
+
         if data == "noop":
             await query.answer()
             return
@@ -2826,6 +3463,7 @@ class TelegramControllerV2:
             app.add_handler(MessageHandler(filters.Regex(r"^/add-owner(?:@\S+)?(?:\s|$)"), self.handle_add_owner))
             app.add_handler(MessageHandler(filters.Regex(r"^/remove-owner(?:@\S+)?(?:\s|$)"), self.handle_remove_owner))
             app.add_handler(MessageHandler(filters.Regex(r"^/video-health(?:@\S+)?(?:\s|$)"), self.handle_video_health))
+            app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_bulk_close_all_phrase))
         except Exception:
             pass
 

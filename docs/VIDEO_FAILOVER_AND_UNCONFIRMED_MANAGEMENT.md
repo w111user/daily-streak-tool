@@ -55,3 +55,34 @@ No bulk clear or bulk retry actions exist.
 - **RECONCILE**: runs read-only verification; `verified` writes authoritative `AttemptStore.save_manual_verification(...)`; `confirmed_not_sent` records disposition without mutating original attempt; `inconclusive` preserves `UNCONFIRMED`.
 - **CLOSE WITHOUT RETRY**: records `MANUALLY_CLOSED_UNKNOWN` with `closed_for_date`, preserves original `UNCONFIRMED` record permanently, creates no retry authorization, and blocks same-day accidental resend.
 - **AUTHORIZE ONE RETRY**: displays duplicate-delivery warning, requires 60s single-use token bound to `(owner_id, chat_id, recipient_uid, attempt_id, action)`, re-reconciles immediately before dispatch (aborts and marks `VERIFIED` if positive delivery evidence appears), consumes single retry authorization atomically, executes via existing `RunLock` + `PauseStore` + `AttemptStore` safeguards with `linked_attempt_id`, and never permits automatic retry if the new attempt also ends `UNCONFIRMED`.
+
+## 3. V2.6 — Bulk UNCONFIRMED Management, Video Grouping & ALL Operations
+
+Three management levels are available through `/unconfirmed` (`Manage UNCONFIRMED`):
+
+1. **Individual attempts** — `/unconfirmed resolve <attempt_id>` (retains `RECONCILE`, `CLOSE WITHOUT RETRY`, `AUTHORIZE ONE RETRY`).
+2. **Group by video** — `/unconfirmed groups`: groups ALL active `UNCONFIRMED` attempts across every page by canonical TikTok video ID (normalizing short URLs via `data/video-health.json` + `resolve_canonical_video_id`, keeping distinct videos separate, and placing records with missing video metadata into `Unknown video`).
+3. **ALL UNCONFIRMED** — `/unconfirmed all`: covers every eligible active `UNCONFIRMED` attempt across all pages and all video groups (excluding `VERIFIED`, `CONFIRMED_NOT_SENT`, and previously closed records).
+
+### V2.6 Permission Matrix
+
+| Feature | Viewer | Operator | Owner |
+|---|:---:|:---:|:---:|
+| View UNCONFIRMED list & stats | Yes | Yes | Yes |
+| View video groups & group details | Yes | Yes | Yes |
+| View ALL warning preview | Yes | Yes | Yes |
+| Reconcile group / Reconcile ALL | No | No | Yes |
+| Close group / Close ALL (`CLOSE ALL <N>`) | No | No | Yes |
+| Authorize individual one-time retry | No | No | Yes |
+| Bulk retry (group or ALL) | Never | Never | Never |
+
+### Confirmation & Stale-Selection Protection
+- Every bulk confirmation token is single-use, expires after **60 seconds**, and binds `(owner_id, chat_id, action, scope, canonical_video_id, exact attempt_ids)`.
+- **ALL closure** requires a multi-step flow: warning preview → `CONTINUE` → `CLOSE WITHOUT RETRY — ALL` → exact final phrase `CLOSE ALL <N>` (computed dynamically).
+- Before any mutation, locks (`_bulk_op_lock`, `RunLock`, `fcntl.flock`) are acquired/checked and the live eligible attempt set is compared against the preview snapshot. Any dataset drift invalidates the confirmation and requires a fresh preview.
+
+### Bulk Audit & Partial Failure Handling
+- Bulk operations append structured `bulk_unconfirmed_operation` events to `data/unconfirmed-audit.jsonl` (`0o600`), recording `operation_id`, `actor_id`, `chat_id`, `action`, `scope`, `canonical_video_id`, `requested_count`, `processed_count`, `closed_attempt_ids`, `reconciled_results`, `skipped_attempts`, `failed_attempts`, and `confirmation_result`.
+- Each attempt is processed independently so one failure does not corrupt unrelated records; skipped and failed items are explicitly reported.
+- Original `observer_attempt_*.json` files remain permanently unchanged as `UNCONFIRMED`.
+- Same-day resend protection (`MANUALLY_CLOSED_UNKNOWN`) blocks accidental duplicate sends while unrelated recipients continue normally.

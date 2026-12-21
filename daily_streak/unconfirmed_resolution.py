@@ -34,6 +34,7 @@ from daily_streak.state import normalize_username
 
 logger = logging.getLogger(__name__)
 
+UNKNOWN_VIDEO_KEY = "__UNKNOWN__"
 UNCONFIRMED_RESOLUTIONS_FILENAME = "unconfirmed-resolutions.json"
 UNCONFIRMED_AUDIT_FILENAME = "unconfirmed-audit.jsonl"
 SCHEMA_VERSION = 1
@@ -44,6 +45,47 @@ _PROCESS_LOCKS_GUARD = threading.Lock()
 
 class UnconfirmedStoreError(RuntimeError):
     """Raised when unconfirmed-resolutions.json is corrupt or unreadable (fail-closed)."""
+
+
+class StaleBulkSelectionError(ValueError):
+    """Raised when the eligible UNCONFIRMED attempt set changed after preview."""
+
+
+class BulkScope(str, Enum):
+    """Scope for deliberate bulk UNCONFIRMED operations."""
+
+    VIDEO_GROUP = "VIDEO_GROUP"
+    ALL = "ALL"
+
+
+@dataclass(slots=True)
+class VideoGroupSummary:
+    """Aggregated UNCONFIRMED attempts sharing one canonical video identity."""
+
+    group_key: str
+    display_label: str
+    canonical_video_id: str | None
+    video_urls: list[str]
+    attempt_ids: list[str]
+    attempts: list[Any]
+    recipient_uids: list[str]
+    excluded_reasons: list[str]
+
+
+@dataclass(slots=True)
+class BulkCloseReport:
+    """Structured result of a bulk CLOSE WITHOUT RETRY operation."""
+
+    operation_id: str
+    scope: str
+    canonical_video_id: str | None
+    requested: int
+    closed: int
+    skipped: int
+    failed: int
+    closed_ids: list[str]
+    skipped_details: list[dict[str, str]]
+    failed_details: list[dict[str, str]]
 
 
 class UnconfirmedDisposition(str, Enum):
@@ -628,6 +670,206 @@ class UnconfirmedResolutionStore:
             )
             return existing
 
+    def record_bulk_audit_event(
+        self,
+        *,
+        operation_id: str,
+        actor_id: int,
+        chat_id: str | int,
+        action: str,
+        scope: str,
+        canonical_video_id: str | None,
+        requested_count: int,
+        processed_count: int,
+        closed_attempt_ids: list[str] | None = None,
+        reconciled_results: list[dict[str, str]] | None = None,
+        skipped_attempts: list[dict[str, str]] | None = None,
+        failed_attempts: list[dict[str, str]] | None = None,
+        confirmation_result: str = "confirmed",
+    ) -> dict[str, Any]:
+        """Append a structured audit record for a bulk UNCONFIRMED operation."""
+        event = {
+            "event_type": "bulk_unconfirmed_operation",
+            "operation_id": str(operation_id),
+            "timestamp": self._now_iso(),
+            "actor_id": int(actor_id),
+            "chat_id": str(chat_id),
+            "action": str(action),
+            "scope": str(scope),
+            "canonical_video_id": str(canonical_video_id) if canonical_video_id else None,
+            "requested_count": int(requested_count),
+            "processed_count": int(processed_count),
+            "closed_attempt_ids": list(closed_attempt_ids or []),
+            "reconciled_results": list(reconciled_results or []),
+            "skipped_attempts": list(skipped_attempts or []),
+            "failed_attempts": list(failed_attempts or []),
+            "confirmation_result": str(confirmation_result),
+        }
+        line = json.dumps(event, ensure_ascii=False) + "\n"
+        with self._locked():
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(self.audit_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                    handle.write(line)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.chmod(self.audit_path, 0o600)
+            except Exception:
+                logger.exception("Failed to append bulk unconfirmed audit event")
+                raise
+        return event
+
+    def bulk_close_without_retry(
+        self,
+        expected_attempt_ids: list[str],
+        *,
+        actor_id: int,
+        chat_id: str | int,
+        scope: BulkScope,
+        canonical_video_id: str | None = None,
+        logical_date: str,
+        operation_id: str,
+        reason: str = "owner_bulk_closed_without_retry",
+        resolver: Callable[[str], tuple[str, str]] | None = None,
+        per_attempt_hook: Callable[[str], None] | None = None,
+    ) -> BulkCloseReport:
+        """Atomically revalidate selection and close eligible UNCONFIRMED attempts as MANUALLY_CLOSED_UNKNOWN.
+
+        Raises ``StaleBulkSelectionError`` before mutating any record if the live
+        eligible attempt ID set no longer matches ``expected_attempt_ids``.
+        """
+        from daily_streak.live_observer import AttemptStore
+
+        expected_sorted = sorted({str(a).strip() for a in expected_attempt_ids if str(a).strip()})
+        closed_ids: list[str] = []
+        skipped_details: list[dict[str, str]] = []
+        failed_details: list[dict[str, str]] = []
+        now_iso = self._now_iso()
+
+        with self._locked():
+            records = self._load_unlocked()
+            att_store = AttemptStore(self.data_dir)
+            verified_ids = att_store._get_verified_attempt_ids()
+            vh_records = _load_video_health_records_safe(self.data_dir)
+
+            all_attempts: dict[str, Any] = {}
+            for att in att_store.load_all():
+                aid = str(getattr(att, "attempt_id", "") or "").strip()
+                if aid and aid not in all_attempts:
+                    all_attempts[aid] = att
+
+            current_eligible: dict[str, Any] = {}
+            for aid, att in all_attempts.items():
+                if aid in verified_ids:
+                    continue
+                rec = records.get(aid)
+                if rec is not None and rec.disposition in RESOLVED_DISPOSITIONS:
+                    continue
+                if not is_attempt_unconfirmed(att):
+                    continue
+                if scope == BulkScope.VIDEO_GROUP:
+                    gkey, _ = normalize_attempt_video_key(att, video_health_records=vh_records, resolver=resolver)
+                    if gkey != canonical_video_id:
+                        continue
+                current_eligible[aid] = att
+
+            current_sorted = sorted(current_eligible.keys())
+            if current_sorted != expected_sorted:
+                raise StaleBulkSelectionError(
+                    f"Selection changed since preview (expected {len(expected_sorted)}, current {len(current_sorted)})."
+                )
+
+            for aid in expected_sorted:
+                att = current_eligible[aid]
+                try:
+                    if per_attempt_hook is not None:
+                        per_attempt_hook(aid)
+                    existing = records.get(aid)
+                    if existing and existing.disposition in RESOLVED_DISPOSITIONS:
+                        skipped_details.append(
+                            {"attempt_id": aid, "reason": f"already_resolved:{existing.disposition.value}"}
+                        )
+                        continue
+                    uid = str(_attempt_attr(att, "recipient_uid", "") or "").strip()
+                    uname = str(_attempt_attr(att, "recipient_username", "") or "").strip()
+                    prev_state = str(_attempt_attr(att, "status", "UNCONFIRMED") or "UNCONFIRMED").strip()
+                    prev_label = existing.disposition.value if existing else prev_state
+                    rec = ResolutionRecord(
+                        original_attempt_id=aid,
+                        recipient_uid=uid,
+                        recipient_username=uname,
+                        disposition=UnconfirmedDisposition.MANUALLY_CLOSED_UNKNOWN,
+                        previous_state=prev_label,
+                        actor_id=int(actor_id),
+                        timestamp=now_iso,
+                        reason=f"{reason} (op={operation_id})",
+                        closed_for_date=str(logical_date or "").strip() or None,
+                        retry_auth_consumed=bool(existing.retry_auth_consumed) if existing else False,
+                        new_attempt_id=existing.new_attempt_id if existing else None,
+                        reconciliation_evidence=existing.reconciliation_evidence if existing else None,
+                    )
+                    records[aid] = rec
+                    self._append_audit_unlocked(
+                        original_attempt_id=aid,
+                        recipient_uid=uid,
+                        actor_id=int(actor_id),
+                        action=f"bulk_close_without_retry:{scope.value}",
+                        reason=f"{reason} (op={operation_id})",
+                        previous_state=prev_label,
+                        resulting_disposition=UnconfirmedDisposition.MANUALLY_CLOSED_UNKNOWN.value,
+                        retry_auth_consumed=rec.retry_auth_consumed,
+                        new_attempt_id=rec.new_attempt_id,
+                    )
+                    closed_ids.append(aid)
+                except Exception as exc:
+                    failed_details.append({"attempt_id": aid, "reason": str(exc)})
+
+            if closed_ids:
+                self._save_unlocked(records)
+
+            # Append bulk summary event inside same lock
+            event = {
+                "event_type": "bulk_unconfirmed_operation",
+                "operation_id": str(operation_id),
+                "timestamp": now_iso,
+                "actor_id": int(actor_id),
+                "chat_id": str(chat_id),
+                "action": "CLOSE_WITHOUT_RETRY",
+                "scope": scope.value,
+                "canonical_video_id": str(canonical_video_id) if canonical_video_id else None,
+                "requested_count": len(expected_sorted),
+                "processed_count": len(closed_ids) + len(skipped_details) + len(failed_details),
+                "closed_attempt_ids": list(closed_ids),
+                "reconciled_results": [],
+                "skipped_attempts": list(skipped_details),
+                "failed_attempts": list(failed_details),
+                "confirmation_result": "confirmed",
+            }
+            fd = os.open(str(self.audit_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.chmod(self.audit_path, 0o600)
+            except Exception:
+                logger.exception("Failed to append bulk close audit event")
+                raise
+
+        return BulkCloseReport(
+            operation_id=str(operation_id),
+            scope=scope.value,
+            canonical_video_id=str(canonical_video_id) if canonical_video_id else None,
+            requested=len(expected_sorted),
+            closed=len(closed_ids),
+            skipped=len(skipped_details),
+            failed=len(failed_details),
+            closed_ids=closed_ids,
+            skipped_details=skipped_details,
+            failed_details=failed_details,
+        )
+
 
 def is_attempt_unconfirmed(attempt: Any) -> bool:
     """Return True if an AttemptState represents an ambiguous/unconfirmed delivery outcome."""
@@ -668,10 +910,12 @@ def list_active_unconfirmed(
     verified_ids = store._get_verified_attempt_ids()
 
     active: list[Any] = []
+    seen_ids: set[str] = set()
     for att in store.load_all():
         aid = str(getattr(att, "attempt_id", "") or "").strip()
-        if not aid:
+        if not aid or aid in seen_ids:
             continue
+        seen_ids.add(aid)
         if aid in verified_ids:
             continue
         rec = resolutions.get(aid)
@@ -685,6 +929,155 @@ def list_active_unconfirmed(
         reverse=True,
     )
     return active
+
+
+def _load_video_health_records_safe(data_dir: str | Path) -> dict[str, list[str]]:
+    """Return mapping of canonical_video_id -> configured_urls from data/video-health.json if readable."""
+    vh_path = Path(data_dir) / "video-health.json"
+    if not vh_path.is_file():
+        return {}
+    try:
+        parsed = json.loads(vh_path.read_text(encoding="utf-8"))
+        if not isinstance(parsed, Mapping):
+            return {}
+        videos = parsed.get("videos")
+        if not isinstance(videos, Mapping):
+            return {}
+        out: dict[str, list[str]] = {}
+        for cid, entry in videos.items():
+            if not isinstance(entry, Mapping):
+                continue
+            urls = entry.get("configured_urls")
+            if isinstance(urls, list):
+                out[str(cid).strip()] = [str(u).strip() for u in urls if isinstance(u, str) and u.strip()]
+        return out
+    except Exception:
+        return {}
+
+
+def normalize_attempt_video_key(
+    attempt: Any,
+    *,
+    video_health_records: Mapping[str, list[str]] | None = None,
+    resolver: Callable[[str], tuple[str, str]] | None = None,
+) -> tuple[str, str | None]:
+    """Normalize an attempt's video identity to (group_key, display_url).
+
+    Prefers explicit numeric ``canonical_video_id``, falls back to persisted
+    ``video-health.json`` short-URL mapping and ``resolve_canonical_video_id``,
+    and returns ``(UNKNOWN_VIDEO_KEY, None)`` when no video identifier exists.
+    """
+    from daily_streak.video_health import resolve_canonical_video_id
+
+    raw_cid = str(_attempt_attr(attempt, "canonical_video_id", "") or "").strip()
+    raw_url = str(_attempt_attr(attempt, "selected_video_url", "") or "").strip()
+    vh_map = video_health_records or {}
+
+    if raw_cid and raw_cid.isdigit():
+        return raw_cid, raw_url or (vh_map.get(raw_cid, [None])[0] if raw_cid in vh_map else None)
+
+    if raw_url:
+        for cid, urls in vh_map.items():
+            if raw_url in urls:
+                return cid, raw_url
+        if resolver is not None:
+            resolved_url, resolved_cid = resolver(raw_url)
+            if resolved_cid:
+                return str(resolved_cid).strip(), resolved_url or raw_url
+        derived = resolve_canonical_video_id(raw_url)
+        if derived:
+            return str(derived).strip(), raw_url
+
+    if raw_cid:
+        if raw_cid in vh_map:
+            return raw_cid, raw_url or (vh_map[raw_cid][0] if vh_map[raw_cid] else None)
+        return raw_cid, raw_url or None
+
+    return UNKNOWN_VIDEO_KEY, None
+
+
+def group_active_unconfirmed_by_video(
+    data_dir: str | Path,
+    *,
+    strict: bool = True,
+    resolver: Callable[[str], tuple[str, str]] | None = None,
+) -> list[VideoGroupSummary]:
+    """Group ALL active UNCONFIRMED attempts across the entire dataset by canonical video ID."""
+    active = list_active_unconfirmed(data_dir, strict=strict)
+    vh_records = _load_video_health_records_safe(data_dir)
+
+    buckets: dict[str, dict[str, Any]] = {}
+    for att in active:
+        aid = str(getattr(att, "attempt_id", "") or "").strip()
+        if not aid:
+            continue
+        gkey, disp_url = normalize_attempt_video_key(att, video_health_records=vh_records, resolver=resolver)
+        b = buckets.get(gkey)
+        if b is None:
+            b = {
+                "urls": [],
+                "attempt_ids": [],
+                "attempts": [],
+                "uids": set(),
+            }
+            buckets[gkey] = b
+        if disp_url and disp_url not in b["urls"]:
+            b["urls"].append(disp_url)
+        b["attempt_ids"].append(aid)
+        b["attempts"].append(att)
+        uid = str(getattr(att, "recipient_uid", "") or "").strip()
+        if uid:
+            b["uids"].add(uid)
+
+    groups: list[VideoGroupSummary] = []
+    for gkey, b in buckets.items():
+        if gkey == UNKNOWN_VIDEO_KEY:
+            label = "Unknown video"
+            cid = None
+        else:
+            label = f"Video {gkey}"
+            cid = gkey
+        groups.append(
+            VideoGroupSummary(
+                group_key=gkey,
+                display_label=label,
+                canonical_video_id=cid,
+                video_urls=sorted(b["urls"]),
+                attempt_ids=b["attempt_ids"],
+                attempts=b["attempts"],
+                recipient_uids=sorted(b["uids"]),
+                excluded_reasons=[],
+            )
+        )
+
+    groups.sort(key=lambda g: (1 if g.group_key == UNKNOWN_VIDEO_KEY else 0, -len(g.attempt_ids), g.group_key))
+    return groups
+
+
+def select_eligible_unconfirmed_for_scope(
+    data_dir: str | Path,
+    *,
+    scope: BulkScope,
+    video_key: str | None = None,
+    strict: bool = True,
+    resolver: Callable[[str], tuple[str, str]] | None = None,
+) -> tuple[list[Any], list[str]]:
+    """Freshly select eligible UNCONFIRMED attempts and sorted unique IDs for a scope."""
+    if scope == BulkScope.ALL:
+        attempts = list_active_unconfirmed(data_dir, strict=strict)
+        ids = sorted({str(getattr(a, "attempt_id", "")).strip() for a in attempts if getattr(a, "attempt_id", None)})
+        return attempts, ids
+    if scope == BulkScope.VIDEO_GROUP:
+        target_key = str(video_key or "").strip()
+        if not target_key:
+            return [], []
+        groups = group_active_unconfirmed_by_video(data_dir, strict=strict, resolver=resolver)
+        for grp in groups:
+            if grp.group_key == target_key:
+                ids = sorted(set(grp.attempt_ids))
+                return list(grp.attempts), ids
+        return [], []
+    raise ValueError(f"Unsupported BulkScope: {scope}")
 
 
 def compute_unconfirmed_stats(
