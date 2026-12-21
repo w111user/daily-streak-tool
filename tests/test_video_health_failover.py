@@ -308,6 +308,29 @@ class ErrorClassificationAndStoreTests(unittest.TestCase):
             self.assertEqual(quarantined, [CID_B])
             self.assertEqual(mgr.select_video([VID_A, VID_B]), (VID_A, CID_A))
 
+    def test_short_url_matches_persisted_canonical_quarantine_offline(self) -> None:
+        short_url = "https://vt.tiktok.com/ZSgMXHJB2/"
+        canonical_id = "7692788440974298375"
+        with TemporaryDirectory() as td:
+            mgr = VideoHealthManager(td)
+            c_rej = classify_delivery_error(
+                "Service 609 ACK status code nonzero: 3",
+                delivery_status="unconfirmed",
+                send_action_reached=True,
+            )
+            mgr.record_failure(canonical_id, short_url, c_rej, recipient_uid="1001")
+            mgr.record_failure(canonical_id, short_url, c_rej, recipient_uid="1002")
+
+            # Offline (no network resolver): short_url must resolve to persisted canonical_id & stay excluded
+            pick = mgr.select_video([short_url, VID_B])
+            self.assertEqual(pick, (VID_B, CID_B))
+
+            summary = mgr.get_summary([short_url, VID_B])
+            by_url = {item["url"]: item for item in summary["videos"]}
+            self.assertEqual(by_url[short_url]["canonical_video_id"], canonical_id)
+            self.assertEqual(by_url[short_url]["state"], "QUARANTINED")
+            self.assertEqual(by_url[VID_B]["state"], "HEALTHY")
+
 
 class AdapterFailoverIntegrationTests(unittest.TestCase):
     def _make_adapter(self, root: Path, videos: list[str], recipients: list[dict[str, Any]], client: FakeEngineClient) -> RustTikTokAdapter:

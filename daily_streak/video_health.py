@@ -852,6 +852,24 @@ class VideoHealthManager:
             self._write_unlocked(records, events)
             return rec
 
+    def _resolve_record_for_url(
+        self,
+        records: Mapping[str, VideoHealthRecord],
+        url: str,
+        *,
+        resolver: Callable[[str], tuple[str, str]] | None = None,
+    ) -> tuple[str, VideoHealthRecord | None]:
+        """Resolve a configured URL to its canonical ID and persisted record offline-safely."""
+        cid = resolve_canonical_video_id(url, resolver=resolver)
+        if cid in records:
+            return cid, records[cid]
+        norm_url = str(url or "").strip()
+        if norm_url:
+            for rec in records.values():
+                if norm_url in rec.configured_urls:
+                    return rec.canonical_video_id, rec
+        return cid, None
+
     def select_video(
         self,
         configured_urls: Sequence[str],
@@ -870,18 +888,20 @@ class VideoHealthManager:
             records, _ = self._read_unlocked()
 
         candidates_by_cid: dict[str, str] = {}
+        matched_records: dict[str, VideoHealthRecord | None] = {}
         for raw_url in configured_urls:
             url = str(raw_url or "").strip()
             if not url:
                 continue
-            cid = resolve_canonical_video_id(url, resolver=resolver)
+            cid, rec = self._resolve_record_for_url(records, url, resolver=resolver)
             if not cid or cid in excluded:
                 continue
-            rec = records.get(cid)
             if rec is not None and rec.state == VideoHealthState.QUARANTINED:
                 continue
             # Keep first configured URL per canonical ID (prevents duplicate short-URL bypass)
-            candidates_by_cid.setdefault(cid, url)
+            if cid not in candidates_by_cid:
+                candidates_by_cid[cid] = url
+                matched_records[cid] = rec
 
         if not candidates_by_cid:
             return None
@@ -889,12 +909,12 @@ class VideoHealthManager:
         healthy_pool = [
             (url, cid)
             for cid, url in candidates_by_cid.items()
-            if (records.get(cid) is None or records[cid].state in (VideoHealthState.HEALTHY, VideoHealthState.RECOVERING))
+            if (matched_records.get(cid) is None or matched_records[cid].state in (VideoHealthState.HEALTHY, VideoHealthState.RECOVERING))  # type: ignore[union-attr]
         ]
         pool = healthy_pool or [
             (url, cid)
             for cid, url in candidates_by_cid.items()
-            if records.get(cid) is not None and records[cid].state == VideoHealthState.SUSPECT
+            if matched_records.get(cid) is not None and matched_records[cid].state == VideoHealthState.SUSPECT  # type: ignore[union-attr]
         ]
         if not pool:
             return None
@@ -918,11 +938,10 @@ class VideoHealthManager:
             url = str(raw_url or "").strip()
             if not url:
                 continue
-            cid = resolve_canonical_video_id(url, resolver=resolver)
+            cid, rec = self._resolve_record_for_url(records, url, resolver=resolver)
             if cid in seen:
                 continue
             seen.add(cid)
-            rec = records.get(cid)
             state = rec.state if rec is not None else VideoHealthState.HEALTHY
             counts[state.value] += 1
             items.append(
