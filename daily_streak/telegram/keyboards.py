@@ -319,6 +319,14 @@ def unconfirmed_bulk_confirm_keyboard(action_prefix: str, token: str) -> Any:
     return InlineKeyboardMarkup(keyboard)
 
 
+def unconfirmed_all_final_cancel_keyboard(token: str) -> Any:
+    """Explicit CANCEL OPERATION button shown alongside the ForceReply CLOSE ALL prompt."""
+    keyboard = [
+        [InlineKeyboardButton("❌ CANCEL OPERATION", callback_data=f"unconf_all_cancel:{token}")]
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+
 def unconfirmed_resolve_keyboard(attempt_id: str) -> Any:
     """Owner-only resolution action keyboard for a single UNCONFIRMED attempt."""
     keyboard = [

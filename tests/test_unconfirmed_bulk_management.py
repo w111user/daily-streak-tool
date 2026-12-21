@@ -52,11 +52,20 @@ class _Chat:
 
 
 class _Msg:
-    def __init__(self, text: str = "", cid: str = "-100123456") -> None:
+    def __init__(
+        self,
+        text: str = "",
+        cid: str = "-100123456",
+        *,
+        message_id: int = 1,
+        reply_to_message: Any = None,
+    ) -> None:
         self.text = text
         self.chat_id = cid
-        self.message_id = 1
-        self.reply_text = AsyncMock()
+        self.message_id = message_id
+        self.reply_to_message = reply_to_message
+        sent_msg = type("_SentPrompt", (), {"message_id": 777})()
+        self.reply_text = AsyncMock(return_value=sent_msg)
 
 
 class _CbQ:
@@ -69,16 +78,26 @@ class _CbQ:
 
 
 class _Update:
-    def __init__(self, uid: int, *, text: str = "", cb: str | None = None, cid: str = "-100123456") -> None:
+    def __init__(
+        self,
+        uid: int,
+        *,
+        text: str = "",
+        cb: str | None = None,
+        cid: str = "-100123456",
+        ctype: str = "group",
+        message_id: int = 1,
+        reply_to_message: Any = None,
+    ) -> None:
         self.effective_user = _User(uid)
-        self.effective_chat = _Chat(cid)
+        self.effective_chat = _Chat(cid, ctype)
         if cb is not None:
             self.callback_query = _CbQ(cb, uid, cid)
             self.message = None
             self.effective_message = self.callback_query.message
         else:
             self.callback_query = None
-            self.message = _Msg(text=text, cid=cid)
+            self.message = _Msg(text=text, cid=cid, message_id=message_id, reply_to_message=reply_to_message)
             self.effective_message = self.message
 
 
@@ -295,20 +314,34 @@ class BulkUnconfirmedManagementTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(any("retry" in b.lower() for b in act_btns))
                 phrase_cb = [b for b in act_btns if b.startswith("unconf_all_close_phrase:")][0]
 
-                # Click CLOSE WITHOUT RETRY — ALL -> requires exact "CLOSE ALL 12"
+                # Click CLOSE WITHOUT RETRY — ALL -> sends ForceReply prompt bound to msg_id=777 + explicit CANCEL button
                 u_ph = _Update(9001, cb=phrase_cb)
                 await ctrl.handle_callback(u_ph, _Ctx())
                 self.assertIn("CLOSE ALL 12", u_ph.callback_query.edit_message_text.call_args.args[0])
+                final_markup = u_ph.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+                self.assertTrue(
+                    any("unconf_all_cancel:" in b.callback_data for r in final_markup.inline_keyboard for b in r)
+                )
+                prompt_msg = u_ph.callback_query.message.reply_text.return_value
+                fr_kw = u_ph.callback_query.message.reply_text.call_args.kwargs
+                self.assertIsNotNone(fr_kw.get("reply_markup"))  # ForceReply enabled
 
-                # Wrong phrase rejected without closing anything
-                u_bad = _Update(9001, text="CLOSE ALL 5")
+                # Non-reply plain text "CLOSE ALL 12" -> guidance message (not silently ignored!)
+                u_noreply = _Update(9001, text="CLOSE ALL 12")
+                await ctrl.handle_bulk_close_all_phrase(u_noreply, _Ctx())
+                self.assertIn("reply directly", u_noreply.message.reply_text.call_args.args[0].lower())
+                self.assertEqual(len(list_active_unconfirmed(data_dir)), 12)
+
+                # Wrong phrase replying to exact prompt rejected without closing anything
+                u_bad = _Update(9001, text="CLOSE ALL 5", reply_to_message=prompt_msg)
                 await ctrl.handle_bulk_close_all_phrase(u_bad, _Ctx())
-                self.assertIn("CLOSE ALL 12", u_bad.message.reply_text.call_args.args[0])
+                self.assertIn("Invalid confirmation phrase", u_bad.message.reply_text.call_args.args[0])
+                self.assertIn("Expected: CLOSE ALL 12", u_bad.message.reply_text.call_args.args[0])
                 self.assertEqual(len(list_active_unconfirmed(data_dir)), 12)
 
                 # Dataset mutation invalidates confirmation!
                 _seed_attempt(data_dir, "extra_99", video_url=VID_B, canonical_video_id=CANON_B, now=now)
-                u_stale = _Update(9001, text="CLOSE ALL 12")
+                u_stale = _Update(9001, text="CLOSE ALL 12", reply_to_message=prompt_msg)
                 await ctrl.handle_bulk_close_all_phrase(u_stale, _Ctx())
                 self.assertIn("thay đổi", u_stale.message.reply_text.call_args.args[0])
                 self.assertEqual(len(list_active_unconfirmed(data_dir)), 13)
@@ -460,6 +493,162 @@ class BulkUnconfirmedManagementTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(by_user["alice"], RecipientStatus.SKIPPED)
             self.assertEqual(by_user["bob"], RecipientStatus.SUCCESS)
             self.assertEqual(by_user["carol"], RecipientStatus.SUCCESS)
+
+    async def test_hotfix_all_cancel_paths_and_stale_isolation(self) -> None:
+        now = datetime(2026, 12, 21, 14, 0, 0, tzinfo=timezone.utc)
+        with TemporaryDirectory() as td:
+            cfg_p, data_dir, _ = _seed_env(Path(td))
+            _seed_multi_page_dataset(data_dir, now)
+            ctrl = TelegramControllerV2(cfg_p, now_provider=lambda: now, systemd_adapter=MockSystemdAdapter())
+
+            with (
+                patch("daily_streak.telegram.keyboards.InlineKeyboardButton", _Btn),
+                patch("daily_streak.telegram.keyboards.InlineKeyboardMarkup", _Markup),
+            ):
+                # Snapshot resolution store before all cancel paths (seeded by closed_0 fixture)
+                res_path = UnconfirmedResolutionStore(data_dir).path
+                res_before = res_path.read_bytes() if res_path.exists() else None
+                # 1. Cancel ALL preview clears buttons and token
+                p = _Update(9001, cb="unconf_all_preview")
+                await ctrl.handle_callback(p, _Ctx())
+                cancel_prev = p.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[1][0].callback_data
+                prev_tok = cancel_prev.split(":", 1)[1]
+
+                # Cross-user and cross-chat cancel MUST fail without removing Owner token
+                await ctrl.handle_callback(_Update(8001, cb=cancel_prev), _Ctx())
+                await ctrl.handle_callback(_Update(9001, cb=cancel_prev, cid="-999999"), _Ctx())
+                self.assertIn(prev_tok, ctrl._confirmations)
+
+                # Valid Owner cancel
+                c_up = _Update(9001, cb=cancel_prev)
+                await ctrl.handle_callback(c_up, _Ctx())
+                self.assertNotIn(prev_tok, ctrl._confirmations)
+                self.assertIn("CANCELLED", c_up.callback_query.edit_message_text.call_args.args[0])
+                self.assertIsNone(c_up.callback_query.edit_message_text.call_args.kwargs.get("reply_markup"))
+
+                # Duplicate cancel is harmless and returns CANCELLED with cleared buttons
+                c_dup = _Update(9001, cb=cancel_prev)
+                await ctrl.handle_callback(c_dup, _Ctx())
+                self.assertIn("CANCELLED", c_dup.callback_query.edit_message_text.call_args.args[0])
+
+                # 2. Cancel ALL action selection
+                p2 = _Update(9001, cb="unconf_all_preview")
+                await ctrl.handle_callback(p2, _Ctx())
+                cont2 = p2.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+                u_cont2 = _Update(9001, cb=cont2)
+                await ctrl.handle_callback(u_cont2, _Ctx())
+                cancel_act = u_cont2.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[2][0].callback_data
+                u_ca = _Update(9001, cb=cancel_act)
+                await ctrl.handle_callback(u_ca, _Ctx())
+                self.assertIn("CANCELLED", u_ca.callback_query.edit_message_text.call_args.args[0])
+
+                # 3. Cancel video-group confirmation + expired cancel
+                pg = _Update(9001, cb=f"unconf_grp_close_preview:{CANON_B}")
+                await ctrl.handle_callback(pg, _Ctx())
+                cancel_g = pg.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0][1].callback_data
+                u_cg = _Update(9001, cb=cancel_g)
+                await ctrl.handle_callback(u_cg, _Ctx())
+                self.assertIn("CANCELLED", u_cg.callback_query.edit_message_text.call_args.args[0])
+
+                # 4. Stale cancel button must NOT affect a newer confirmation
+                p_old = _Update(9001, cb="unconf_all_preview")
+                await ctrl.handle_callback(p_old, _Ctx())
+                stale_cancel = p_old.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[1][0].callback_data
+                p_new = _Update(9001, cb="unconf_all_preview")
+                await ctrl.handle_callback(p_new, _Ctx())
+                new_cont = p_new.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+                new_tok = new_cont.split(":", 1)[1]
+                await ctrl.handle_callback(_Update(9001, cb=stale_cancel), _Ctx())
+                self.assertIn(new_tok, ctrl._confirmations)
+
+                # Zero mutations across all cancel paths
+                self.assertEqual(len(list_active_unconfirmed(data_dir)), 12)
+                res_after = res_path.read_bytes() if res_path.exists() else None
+                self.assertEqual(res_after, res_before)
+
+    async def test_hotfix_e2e_forcereply_group_and_private_and_guards(self) -> None:
+        now = datetime(2026, 12, 21, 14, 0, 0, tzinfo=timezone.utc)
+        for chat_label, chat_id, chat_type in [("group", "-100123456", "group"), ("private", "9001", "private")]:
+            with self.subTest(chat=chat_label), TemporaryDirectory() as td:
+                cfg_p, data_dir, cfg = _seed_env(Path(td))
+                if chat_type == "private":
+                    cfg["telegram"]["chat_id"] = "9001"
+                    cfg_p.write_text(json.dumps(cfg), encoding="utf-8")
+                _seed_multi_page_dataset(data_dir, now)
+                ctrl = TelegramControllerV2(cfg_p, now_provider=lambda: now, systemd_adapter=MockSystemdAdapter())
+
+                with (
+                    patch("daily_streak.telegram.keyboards.InlineKeyboardButton", _Btn),
+                    patch("daily_streak.telegram.keyboards.InlineKeyboardMarkup", _Markup),
+                ):
+                    # Flow 1: preview -> continue -> final prompt -> CANCEL -> reply rejected
+                    p1 = _Update(9001, cb="unconf_all_preview", cid=chat_id, ctype=chat_type)
+                    await ctrl.handle_callback(p1, _Ctx())
+                    c1 = p1.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+                    uc1 = _Update(9001, cb=c1, cid=chat_id, ctype=chat_type)
+                    await ctrl.handle_callback(uc1, _Ctx())
+                    ph1 = uc1.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[1][0].callback_data
+                    uph1 = _Update(9001, cb=ph1, cid=chat_id, ctype=chat_type)
+                    await ctrl.handle_callback(uph1, _Ctx())
+                    prompt1 = uph1.callback_query.message.reply_text.return_value
+                    cancel_final = uph1.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+
+                    # Cancel final confirmation
+                    u_cf = _Update(9001, cb=cancel_final, cid=chat_id, ctype=chat_type)
+                    await ctrl.handle_callback(u_cf, _Ctx())
+                    self.assertIn("CANCELLED", u_cf.callback_query.edit_message_text.call_args.args[0])
+
+                    # Reply to cancelled prompt MUST be rejected with explicit feedback
+                    u_late = _Update(9001, text="CLOSE ALL 12", cid=chat_id, ctype=chat_type, reply_to_message=prompt1)
+                    await ctrl.handle_bulk_close_all_phrase(u_late, _Ctx())
+                    self.assertIn("already cancelled", u_late.message.reply_text.call_args.args[0].lower())
+                    self.assertEqual(len(list_active_unconfirmed(data_dir)), 12)
+
+                    # Ordinary unrelated text is silently ignored
+                    u_chat = _Update(9001, text="hello team", cid=chat_id, ctype=chat_type)
+                    await ctrl.handle_bulk_close_all_phrase(u_chat, _Ctx())
+                    u_chat.message.reply_text.assert_not_called()
+
+                    # Flow 2: fresh preview -> continue -> final prompt -> auth/chat guards -> valid ForceReply succeeds ONCE -> replay rejected
+                    p2 = _Update(9001, cb="unconf_all_preview", cid=chat_id, ctype=chat_type)
+                    await ctrl.handle_callback(p2, _Ctx())
+                    c2 = p2.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+                    uc2 = _Update(9001, cb=c2, cid=chat_id, ctype=chat_type)
+                    await ctrl.handle_callback(uc2, _Ctx())
+                    ph2 = uc2.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[1][0].callback_data
+                    uph2 = _Update(9001, cb=ph2, cid=chat_id, ctype=chat_type)
+                    await ctrl.handle_callback(uph2, _Ctx())
+                    prompt2 = uph2.callback_query.message.reply_text.return_value
+
+                    # Unauthorized user replying to Owner's prompt rejected; Owner token preserved
+                    u_unauth = _Update(7001, text="CLOSE ALL 12", cid=chat_id, ctype=chat_type, reply_to_message=prompt2)
+                    await ctrl.handle_bulk_close_all_phrase(u_unauth, _Ctx())
+                    self.assertIn("not authorized", u_unauth.message.reply_text.call_args.args[0].lower())
+                    self.assertEqual(len(list_active_unconfirmed(data_dir)), 12)
+
+                    # Different chat replying to Owner's prompt rejected
+                    u_xchat = _Update(9001, text="CLOSE ALL 12", cid="-999888", ctype="group", reply_to_message=prompt2)
+                    await ctrl.handle_bulk_close_all_phrase(u_xchat, _Ctx())
+                    self.assertIn("not authorized", u_xchat.message.reply_text.call_args.args[0].lower())
+                    self.assertEqual(len(list_active_unconfirmed(data_dir)), 12)
+
+                    # Valid ForceReply succeeds once and returns BULK CLOSE SUMMARY
+                    u_ok = _Update(9001, text="CLOSE ALL 12", cid=chat_id, ctype=chat_type, reply_to_message=prompt2)
+                    await ctrl.handle_bulk_close_all_phrase(u_ok, _Ctx())
+                    summary = u_ok.message.reply_text.call_args.args[0]
+                    self.assertIn("BULK CLOSE SUMMARY", summary)
+                    self.assertIn("Closed:* `12`", summary)
+                    self.assertEqual(len(list_active_unconfirmed(data_dir)), 0)
+
+                    # Replayed phrase / duplicate update rejected cleanly
+                    u_rep = _Update(9001, text="CLOSE ALL 12", cid=chat_id, ctype=chat_type, reply_to_message=prompt2)
+                    await ctrl.handle_bulk_close_all_phrase(u_rep, _Ctx())
+                    self.assertIn("expired", u_rep.message.reply_text.call_args.args[0].lower())
+
+                    # Existing commands still work
+                    u_stats = _Update(9001, text="/unconfirmed stats", cid=chat_id, ctype=chat_type)
+                    await ctrl.handle_unconfirmed(u_stats, _Ctx(["stats"]))
+                    self.assertIn("0", u_stats.message.reply_text.call_args.args[0])
 
 
 if __name__ == "__main__":

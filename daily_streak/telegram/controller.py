@@ -40,6 +40,7 @@ from daily_streak.telegram.keyboards import (
     streaks_keyboard,
     video_health_reset_confirm_keyboard,
     unconfirmed_all_actions_keyboard,
+    unconfirmed_all_final_cancel_keyboard,
     unconfirmed_bulk_confirm_keyboard,
     unconfirmed_confirm_keyboard,
 )
@@ -159,6 +160,8 @@ class TelegramControllerV2:
         self._streaks_refresh_lock = asyncio.Lock()
         self._streak_refresher = streak_refresher
         self._unconfirmed_reconciler = unconfirmed_reconciler
+        self._retired_phrase_prompts: dict[int, tuple[str, int, str]] = {}
+        self._recent_retired_all_by_user_chat: dict[tuple[int, str], str] = {}
 
         initial_config = self.config_loader(self.config_path)
 
@@ -1418,6 +1421,7 @@ class TelegramControllerV2:
                         strict=True,
                     )
                     if ids:
+                        self._invalidate_pending_all_tokens(uid, cid)
                         conf = self.confirmation_manager.create(
                             "unconfirmed_all_preview",
                             uid,
@@ -1440,6 +1444,47 @@ class TelegramControllerV2:
         uid = int(getattr(user, "id", 0) or 0)
         cid = str(getattr(chat, "id", "") or "").strip()
         return uid, cid
+
+    def _record_retired_prompt(self, prompt_message_id: Any, status: str, owner_id: int, chat_id: str) -> None:
+        """Track retired ForceReply prompt IDs (bounded) so late/cancelled replies get explicit feedback."""
+        if prompt_message_id is not None:
+            try:
+                mid = int(prompt_message_id)
+                self._retired_phrase_prompts[mid] = (str(status), int(owner_id), str(chat_id).strip())
+                if len(self._retired_phrase_prompts) > 200:
+                    oldest_key = next(iter(self._retired_phrase_prompts))
+                    self._retired_phrase_prompts.pop(oldest_key, None)
+            except (TypeError, ValueError):
+                pass
+        key = (int(owner_id), str(chat_id).strip())
+        self._recent_retired_all_by_user_chat[key] = str(status)
+        if len(self._recent_retired_all_by_user_chat) > 200:
+            oldest_uk = next(iter(self._recent_retired_all_by_user_chat))
+            self._recent_retired_all_by_user_chat.pop(oldest_uk, None)
+
+    def _sweep_expired_phrase_prompts(self) -> None:
+        """Capture expired phrase-confirmation prompt metadata before cleanup_expired() removes tokens."""
+        for tok, conf in list(self._confirmations.items()):
+            if conf.action == "unconfirmed_all_close_phrase" and conf.is_expired():
+                pmid = conf.metadata.get("prompt_message_id") or conf.message_id
+                self._record_retired_prompt(pmid, "expired", conf.user_id, conf.chat_id)
+                conf.consumed = True
+                self._confirmations.pop(tok, None)
+
+    def _invalidate_pending_all_tokens(self, user_id: int, chat_id: str) -> None:
+        """Invalidate older pending ALL tokens strictly for (user_id, chat_id)."""
+        clean_cid = str(chat_id).strip()
+        for tok, conf in list(self._confirmations.items()):
+            if (
+                conf.user_id == int(user_id)
+                and conf.chat_id == clean_cid
+                and conf.action in ("unconfirmed_all_preview", "unconfirmed_all_action", "unconfirmed_all_close_phrase")
+            ):
+                if conf.action == "unconfirmed_all_close_phrase":
+                    pmid = conf.metadata.get("prompt_message_id") or conf.message_id
+                    self._record_retired_prompt(pmid, "cancelled", conf.user_id, conf.chat_id)
+                conf.consumed = True
+                self._confirmations.pop(tok, None)
 
     async def _execute_bulk_reconcile(
         self,
@@ -1628,7 +1673,7 @@ class TelegramControllerV2:
         return True, "\n".join(lines)
 
     async def handle_bulk_close_all_phrase(self, update: Any, context: Any) -> None:
-        """Handle explicit final text confirmation 'CLOSE ALL <N>' for ALL bulk closure."""
+        """Handle explicit ForceReply confirmation 'CLOSE ALL <N>' in both groups and private chats."""
         msg = getattr(update, "effective_message", None) or getattr(update, "message", None)
         if msg is None:
             return
@@ -1639,60 +1684,129 @@ class TelegramControllerV2:
         if not user_id or not chat_id:
             return
 
-        # Find any active pending CLOSE ALL phrase token for this (user_id, chat_id)
+        # Capture expired ForceReply prompts BEFORE cleanup_expired() purges them
+        self._sweep_expired_phrase_prompts()
         self.confirmation_manager.cleanup_expired()
-        pending_tok: str | None = None
-        for tok, conf in list(self._confirmations.items()):
-            if (
+
+        reply_to_msg = getattr(msg, "reply_to_message", None)
+        reply_to_id: int | None = None
+        if reply_to_msg is not None:
+            raw_rid = getattr(reply_to_msg, "message_id", None)
+            if raw_rid is not None:
+                try:
+                    reply_to_id = int(raw_rid)
+                except (TypeError, ValueError):
+                    reply_to_id = None
+
+        # Path 1: reply targets an active unconfirmed_all_close_phrase prompt message
+        if reply_to_id is not None:
+            matched_tok: str | None = None
+            matched_conf: RunConfirmation | None = None
+            for tok, conf in list(self._confirmations.items()):
+                if conf.action != "unconfirmed_all_close_phrase":
+                    continue
+                pmid = conf.metadata.get("prompt_message_id") or conf.message_id
+                if pmid is not None and int(pmid) == reply_to_id:
+                    matched_tok = tok
+                    matched_conf = conf
+                    break
+
+            if matched_conf is not None and matched_tok is not None:
+                _, role, _ = self.auth_manager.is_authorized(update, Role.OWNER, refresh_session=False)
+                if matched_conf.chat_id != chat_id or matched_conf.user_id != user_id or role < Role.OWNER:
+                    await msg.reply_text("You are not authorized to confirm this operation.")
+                    return
+                if matched_conf.is_expired():
+                    self._record_retired_prompt(reply_to_id, "expired", matched_conf.user_id, matched_conf.chat_id)
+                    matched_conf.consumed = True
+                    self._confirmations.pop(matched_tok, None)
+                    await msg.reply_text("Confirmation expired.\n\nNo attempts were modified.\nPlease generate a new preview.")
+                    return
+                expected_phrase = str(matched_conf.metadata.get("expected_phrase") or "")
+                if raw_text != expected_phrase:
+                    await msg.reply_text(
+                        f"Invalid confirmation phrase.\n\nExpected: {expected_phrase}\n\nNo attempts were modified."
+                    )
+                    return
+
+                valid, consumed_conf, reason = self.confirmation_manager.validate_and_consume(
+                    matched_tok, user_id, chat_id, expected_action="unconfirmed_all_close_phrase"
+                )
+                if not valid or consumed_conf is None:
+                    await msg.reply_text(f"Confirmation expired.\n\nNo attempts were modified.\n({reason})")
+                    return
+                self._record_retired_prompt(reply_to_id, "consumed", user_id, chat_id)
+                if not await self._check_permission(update, Role.OWNER, refresh_session=False, action="unconf_all_close_dispatch"):
+                    return
+
+                from daily_streak.unconfirmed_resolution import BulkScope
+
+                expected_ids = list(consumed_conf.metadata.get("attempt_ids") or [])
+                try:
+                    _, summary_text = await self._execute_bulk_close(
+                        cfg=self._get_config(),
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        scope=BulkScope.ALL,
+                        video_key=None,
+                        expected_ids=expected_ids,
+                    )
+                except Exception as exc:
+                    logger.error(
+                        "Unexpected error during CLOSE ALL execution (chat_id=%s, user_id=%s, count=%d): %s",
+                        chat_id,
+                        user_id,
+                        len(expected_ids),
+                        exc,
+                    )
+                    await msg.reply_text("❌ Bulk close failed due to an unexpected internal error. No retry was performed.")
+                    return
+                await msg.reply_text(summary_text, parse_mode="Markdown")
+                return
+
+            # Path 2: reply targets a retired (cancelled / expired / consumed) prompt message
+            retired = self._retired_phrase_prompts.get(reply_to_id)
+            if retired is not None:
+                ret_status, owner_id, orig_chat_id = retired
+                _, role, _ = self.auth_manager.is_authorized(update, Role.OWNER, refresh_session=False)
+                if user_id != owner_id or chat_id != orig_chat_id or role < Role.OWNER:
+                    await msg.reply_text("You are not authorized to confirm this operation.")
+                    return
+                if ret_status == "cancelled":
+                    await msg.reply_text(
+                        "This operation was already cancelled.\n\nNo attempts were modified.\nPlease generate a new preview."
+                    )
+                else:
+                    await msg.reply_text(
+                        "Confirmation expired.\n\nNo attempts were modified.\nPlease generate a new preview."
+                    )
+                return
+
+        # Path 3: non-reply CLOSE ALL text guidance (never silently ignore expected Owner confirmation attempts)
+        if raw_text.upper().startswith("CLOSE ALL"):
+            has_active_for_user_chat = any(
                 conf.action == "unconfirmed_all_close_phrase"
                 and not conf.consumed
                 and not conf.is_expired()
                 and conf.user_id == user_id
                 and conf.chat_id == chat_id
-            ):
-                pending_tok = tok
-                break
-        if pending_tok is None:
-            return  # Normal chat message — ignore silently
-
-        if not await self._check_permission(update, Role.OWNER, refresh_session=False, action="unconf_all_close_phrase_submit"):
-            return
-        if await self._reject_if_pilot_read_only(update):
-            return
-
-        conf = self._confirmations.get(pending_tok)
-        if conf is None or conf.consumed or conf.is_expired():
-            await msg.reply_text("⏳ Xác nhận `CLOSE ALL` đã hết hạn. Vui lòng tạo preview mới.", parse_mode="Markdown")
-            return
-        expected_phrase = str(conf.metadata.get("expected_phrase") or "")
-        if raw_text != expected_phrase:
-            await msg.reply_text(
-                f"❌ Cụm xác nhận không khớp. Vui lòng nhập chính xác:\n\n`{sanitize_telegram_code(expected_phrase)}`",
-                parse_mode="Markdown",
+                for conf in self._confirmations.values()
             )
-            return
+            if has_active_for_user_chat:
+                await msg.reply_text("Please reply directly to the FINAL CONFIRMATION message.")
+                return
+            recent_state = self._recent_retired_all_by_user_chat.get((user_id, chat_id))
+            if recent_state == "cancelled":
+                await msg.reply_text(
+                    "This operation was already cancelled.\n\nNo attempts were modified.\nPlease generate a new preview."
+                )
+                return
+            if recent_state == "expired":
+                await msg.reply_text("Confirmation expired.\n\nNo attempts were modified.\nPlease generate a new preview.")
+                return
 
-        valid, consumed_conf, reason = self.confirmation_manager.validate_and_consume(
-            pending_tok, user_id, chat_id, expected_action="unconfirmed_all_close_phrase"
-        )
-        if not valid or consumed_conf is None:
-            await msg.reply_text(f"⛔ {sanitize_telegram_code(reason)}", parse_mode="Markdown")
-            return
-        if not await self._check_permission(update, Role.OWNER, refresh_session=False, action="unconf_all_close_dispatch"):
-            return
-
-        from daily_streak.unconfirmed_resolution import BulkScope
-
-        expected_ids = list(consumed_conf.metadata.get("attempt_ids") or [])
-        _, summary_text = await self._execute_bulk_close(
-            cfg=self._get_config(),
-            user_id=user_id,
-            chat_id=chat_id,
-            scope=BulkScope.ALL,
-            video_key=None,
-            expected_ids=expected_ids,
-        )
-        await msg.reply_text(summary_text, parse_mode="Markdown")
+        # Path 4: ordinary unrelated text message — return silently without interfering with other handlers
+        return
 
     # -------------------------------------------------------------------------
     # Callback Query Router
@@ -2808,6 +2922,7 @@ class TelegramControllerV2:
                         strict=True,
                     )
                     if ids:
+                        self._invalidate_pending_all_tokens(user_id, chat_id)
                         conf = self.confirmation_manager.create(
                             "unconfirmed_all_preview",
                             user_id,
@@ -2891,16 +3006,31 @@ class TelegramControllerV2:
             expected_action = "unconfirmed_group_close" if is_close else "unconfirmed_group_reconcile"
             if action.endswith("_cancel"):
                 conf = self._confirmations.get(token)
-                if not conf or conf.consumed or conf.is_expired() or conf.action != expected_action:
-                    await query.answer("Yêu cầu đã hết hạn hoặc không tồn tại.", show_alert=True)
+                if conf is not None and (conf.user_id != user_id or conf.chat_id != chat_id):
+                    await query.answer("You are not authorized to cancel this operation.", show_alert=True)
+                    return
+                if conf is None or conf.consumed or conf.is_expired() or conf.action != expected_action:
+                    await query.answer("Operation already cancelled or expired.")
+                    try:
+                        await query.edit_message_text(
+                            "❌ *CANCELLED*\n\nThis confirmation was already cancelled or expired.\nNo UNCONFIRMED attempts were modified.",
+                            reply_markup=None,
+                            parse_mode="Markdown",
+                        )
+                    except Exception:
+                        pass
                     return
                 ok, cancel_msg = self.confirmation_manager.cancel(token, user_id, chat_id)
                 if not ok:
                     await query.answer(cancel_msg, show_alert=True)
                     return
-                await query.answer("Đã hủy.")
+                await query.answer("Operation cancelled.")
                 try:
-                    await query.edit_message_text("❌ *Đã hủy thao tác nhóm video.*", parse_mode="Markdown")
+                    await query.edit_message_text(
+                        "❌ *CANCELLED*\n\nThe pending operation has been cancelled.\nConfirmation token invalidated.\nNo UNCONFIRMED attempts were modified.",
+                        reply_markup=None,
+                        parse_mode="Markdown",
+                    )
                 except Exception:
                     pass
                 return
@@ -2938,21 +3068,42 @@ class TelegramControllerV2:
             if not await self._check_permission(update, Role.OWNER, refresh_session=False, action="unconf_all_cancel"):
                 return
             token = data.split(":", 1)[1].strip()
+            self._sweep_expired_phrase_prompts()
             conf = self._confirmations.get(token)
-            if not conf or conf.consumed or conf.is_expired() or conf.action not in (
+            if conf is not None and (conf.user_id != user_id or conf.chat_id != chat_id):
+                await query.answer("You are not authorized to cancel this operation.", show_alert=True)
+                return
+            if conf is None or conf.consumed or conf.is_expired() or conf.action not in (
                 "unconfirmed_all_preview",
                 "unconfirmed_all_action",
                 "unconfirmed_all_close_phrase",
             ):
-                await query.answer("Yêu cầu đã hết hạn hoặc không tồn tại.", show_alert=True)
+                await query.answer("Operation already cancelled or expired.")
+                try:
+                    await query.edit_message_text(
+                        "❌ *CANCELLED*\n\nThis confirmation was already cancelled or expired.\nNo UNCONFIRMED attempts were modified.",
+                        reply_markup=None,
+                        parse_mode="Markdown",
+                    )
+                except Exception:
+                    pass
                 return
+            pmid = conf.metadata.get("prompt_message_id") or conf.message_id
             ok, cancel_msg = self.confirmation_manager.cancel(token, user_id, chat_id)
             if not ok:
                 await query.answer(cancel_msg, show_alert=True)
                 return
-            await query.answer("Đã hủy.")
+            if conf.action == "unconfirmed_all_close_phrase":
+                self._record_retired_prompt(pmid, "cancelled", user_id, chat_id)
+            else:
+                self._recent_retired_all_by_user_chat[(user_id, chat_id)] = "cancelled"
+            await query.answer("Operation cancelled.")
             try:
-                await query.edit_message_text("❌ *Đã hủy thao tác ALL UNCONFIRMED.*", parse_mode="Markdown")
+                await query.edit_message_text(
+                    "❌ *CANCELLED*\n\nThe pending operation has been cancelled.\nConfirmation token invalidated.\nNo UNCONFIRMED attempts were modified.",
+                    reply_markup=None,
+                    parse_mode="Markdown",
+                )
             except Exception:
                 pass
             return
@@ -3062,27 +3213,68 @@ class TelegramControllerV2:
                 await query.answer("Dữ liệu đã thay đổi sau khi preview! Vui lòng mở lại.", show_alert=True)
                 return
             phrase = f"CLOSE ALL {len(current_ids)}"
+            self._invalidate_pending_all_tokens(user_id, chat_id)
             phrase_conf = self.confirmation_manager.create(
                 "unconfirmed_all_close_phrase",
                 user_id,
                 chat_id,
                 target="ALL",
                 ttl_seconds=CONFIRMATION_EXPIRATION_SECONDS,
-                metadata={"scope": "ALL", "attempt_ids": current_ids, "expected_phrase": phrase},
+                metadata={
+                    "scope": "ALL",
+                    "attempt_ids": current_ids,
+                    "expected_count": len(current_ids),
+                    "expected_phrase": phrase,
+                },
             )
-            await query.answer("Nhập cụm xác nhận cuối cùng.")
+            await query.answer("Reply directly to the confirmation prompt.")
             try:
                 await query.edit_message_text(
                     f"⚠️ *FINAL CONFIRMATION — CLOSE ALL UNCONFIRMED*\n\n"
-                    f"To confirm, enter:\n\n`{phrase}`\n\n"
-                    "• Original `UNCONFIRMED` history will be preserved.\n"
-                    "• No messages will be sent and no retry authorization will be created.\n"
+                    f"Affected attempts: `{len(current_ids)}`\n\n"
+                    f"Reply directly to the prompt below with:\n\n`{phrase}`\n\n"
+                    "Or tap *CANCEL OPERATION* below.\n"
                     "⏳ *Expires in 60 seconds.*",
+                    reply_markup=unconfirmed_all_final_cancel_keyboard(phrase_conf.token),
                     parse_mode="Markdown",
                 )
             except Exception:
                 pass
-            _ = phrase_conf
+
+            force_reply_markup: Any = None
+            try:
+                from telegram import ForceReply
+
+                force_reply_markup = ForceReply(selective=True, input_field_placeholder=phrase)
+            except Exception:
+                force_reply_markup = None
+
+            sent_prompt: Any = None
+            prompt_text = (
+                f"⚠️ *FINAL CONFIRMATION — CLOSE ALL UNCONFIRMED*\n\n"
+                f"Affected attempts: `{len(current_ids)}`\n\n"
+                f"Reply directly to this message with:\n\n`{phrase}`\n\n"
+                "• Original `UNCONFIRMED` history will be preserved.\n"
+                "• No messages will be sent and no retry authorization will be created.\n"
+                "⏳ *Expires in 60 seconds.*"
+            )
+            reply_fn = getattr(query.message, "reply_text", None)
+            if callable(reply_fn):
+                try:
+                    sent_prompt = await reply_fn(
+                        prompt_text,
+                        reply_markup=force_reply_markup,
+                        parse_mode="Markdown",
+                    )
+                except Exception as exc:
+                    logger.error("Failed to send ForceReply CLOSE ALL prompt: %s", exc)
+            prompt_msg_id = getattr(sent_prompt, "message_id", None)
+            if prompt_msg_id is not None:
+                try:
+                    phrase_conf.message_id = int(prompt_msg_id)
+                    phrase_conf.metadata["prompt_message_id"] = int(prompt_msg_id)
+                except (TypeError, ValueError):
+                    pass
             return
 
         if data == "noop":
