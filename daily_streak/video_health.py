@@ -863,10 +863,10 @@ class VideoHealthManager:
         cid = resolve_canonical_video_id(url, resolver=resolver)
         if cid in records:
             return cid, records[cid]
-        norm_url = str(url or "").strip()
+        norm_url = str(url or "").strip().rstrip("/")
         if norm_url:
             for rec in records.values():
-                if norm_url in rec.configured_urls:
+                if any(str(cu or "").strip().rstrip("/") == norm_url for cu in rec.configured_urls):
                     return rec.canonical_video_id, rec
         return cid, None
 
@@ -948,6 +948,7 @@ class VideoHealthManager:
                 {
                     "canonical_video_id": cid,
                     "url": url,
+                    "configured_urls": list(rec.configured_urls) if rec else [url],
                     "state": state.value,
                     "verified_successes": rec.verified_successes if rec else 0,
                     "consecutive_video_errors": rec.consecutive_video_errors if rec else 0,

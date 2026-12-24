@@ -27,6 +27,7 @@ from daily_streak.models import (
     RecipientResult,
     RecipientStatus,
     RunSummary,
+    SkipReason,
 )
 from daily_streak.live_observer import AttemptState, AttemptStore
 from daily_streak.paths import get_data_dir
@@ -670,6 +671,7 @@ class RustTikTokAdapter:
                 ),
                 elapsed_seconds=0.0,
                 selected_engine=self.engine_id,
+                skip_reason=SkipReason.ALREADY_SENT_TODAY.value,
             )
 
         # 1b. Same-day MANUALLY_CLOSED_UNKNOWN guard: prevents accidental same-cycle duplicate resend
@@ -705,6 +707,7 @@ class RustTikTokAdapter:
                     ),
                     elapsed_seconds=0.0,
                     selected_engine=self.engine_id,
+                    skip_reason=SkipReason.MANUALLY_CLOSED_UNKNOWN.value,
                 )
 
         # 2. Unresolved prior submission guard: ordinary force DOES NOT bypass this!
@@ -763,6 +766,7 @@ class RustTikTokAdapter:
                         ),
                         elapsed_seconds=0.0,
                         selected_engine=self.engine_id,
+                        skip_reason=SkipReason.UNRESOLVED_HOLD.value,
                     )
                 else:
                     logger.warning(
@@ -1555,6 +1559,7 @@ class RustTikTokAdapter:
                                 conversation_id=calc_cid or None,
                                 is_dry_run=True,
                                 send_action_reached=False,
+                                skip_reason=SkipReason.NOT_ELIGIBLE.value if is_dry_run else SkipReason.UNKNOWN.value,
                             )
                         elif status_str == "CONFIRMED_NOT_SENT":
                             cls_info = classify_delivery_error(
@@ -1764,6 +1769,7 @@ class RustTikTokAdapter:
                                 conversation_id=calc_cid or None,
                                 is_dry_run=True,
                                 send_action_reached=False,
+                                skip_reason=SkipReason.NOT_ELIGIBLE.value,
                             )
                         else:
                             # INVARIANT 6: An ambiguous IPC / communication failure during send must NOT be marked CONFIRMED_NOT_SENT.

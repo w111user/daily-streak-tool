@@ -138,11 +138,14 @@ class DaemonTests(unittest.TestCase):
         mock_bot.send_message.assert_awaited_once_with(
             chat_id="chat_xyz_789",
             text=(
-                "Daily Streak Tool \u2014 batch completed\n"
+                "Daily Streak Tool \u2014 batch completed with partial failures\n"
                 "Success: 3\n"
                 "Failed: 1\n"
                 "Unconfirmed: 1\n"
-                "Skipped: 2"
+                "Skipped: 2\n"
+                f"Operation ID: {summary.operation_id}\n"
+                "Skip reasons:\n"
+                "- Unknown: 2"
             ),
         )
 

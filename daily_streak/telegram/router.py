@@ -1231,11 +1231,21 @@ class TelegramRouter:
             return "🎬 Kho video đang trống. Vui lòng thêm video vào cấu hình.", back_to_main_keyboard()
 
         health_by_cid: dict[str, dict[str, Any]] = {}
+        health_by_url: dict[str, dict[str, Any]] = {}
         health_corrupt = False
         try:
             summary = VideoHealthManager(self._get_data_dir(), now_provider=self.now_provider).get_summary(videos)
             for item in summary.get("videos", []):
-                health_by_cid[str(item.get("canonical_video_id") or "")] = item
+                cid_key = str(item.get("canonical_video_id") or "")
+                if cid_key:
+                    health_by_cid[cid_key] = item
+                item_url = str(item.get("url") or "").strip().rstrip("/")
+                if item_url:
+                    health_by_url[item_url] = item
+                for curl in item.get("configured_urls") or []:
+                    clean_curl = str(curl or "").strip().rstrip("/")
+                    if clean_curl:
+                        health_by_url[clean_curl] = item
         except VideoHealthStoreError:
             health_corrupt = True
 
@@ -1257,17 +1267,18 @@ class TelegramRouter:
         for idx, v in enumerate(page_items, start=start_idx + 1):
             url = str(v)
             cid = resolve_canonical_video_id(url)
-            info = health_by_cid.get(cid)
+            info = health_by_url.get(url.strip().rstrip("/")) or health_by_cid.get(cid)
             if health_corrupt or info is None:
                 badge = "❔ `UNKNOWN`" if health_corrupt else "✅ `HEALTHY`"
                 lines.append(f"{idx}. {badge} — `{url}`")
             else:
                 st = str(info.get("state", "HEALTHY"))
+                display_cid = str(info.get("canonical_video_id") or cid)
                 icon = icons.get(st, "•")
                 last_ok = info.get("last_success_at") or "chưa có"
                 last_err = info.get("last_failure_at") or "không"
                 lines.append(
-                    f"{idx}. {icon} `{st}` (ID: `{sanitize_telegram_code(cid)}`)\n"
+                    f"{idx}. {icon} `{st}` (ID: `{sanitize_telegram_code(display_cid)}`)\n"
                     f"   `{url}`\n"
                     f"   Thành công cuối: `{sanitize_telegram_code(last_ok)}` | Lỗi cuối: `{sanitize_telegram_code(last_err)}`"
                 )
@@ -1933,8 +1944,15 @@ class TelegramRouter:
             unconf = run.get("unconfirmed", run.get("unconfirmed_count", 0))
             skip = run.get("skipped", run.get("skipped_count", 0))
             trigger = run.get("trigger", "batch")
+            op_id = str(run.get("operation_id") or "").strip()
+            outcome = str(run.get("outcome") or "").strip()
+            meta_suffix = ""
+            if outcome:
+                meta_suffix += f" • `{sanitize_telegram_code(outcome)}`"
+            if op_id:
+                meta_suffix += f" • ID: `{sanitize_telegram_code(op_id)}`"
             lines.append(
-                f"• `{completed_at}` `[{trigger}]` ({dur_text})\n"
+                f"• `{completed_at}` `[{trigger}]` ({dur_text}){meta_suffix}\n"
                 f"  ✅ Thành công: {succ} | ❌ Lỗi: {fail} | ⚠️ Chưa rõ: {unconf} | ⏭ Bỏ qua: {skip}"
             )
 
@@ -2033,6 +2051,7 @@ class TelegramRouter:
             lines.extend([
                 "\n*Lệnh vận hành (Operator & Owner):*",
                 "• `/run` — Khởi chạy gửi link thủ công (xác nhận 60s)",
+                "• `/run-details <operation_id>` — Xem chi tiết kết quả/lý do bỏ qua từng người nhận",
                 "• `/cancel-run` — Dừng an toàn lượt gửi đang diễn ra",
                 "• `/retry @username` — Thử lại cho một recipient bị lỗi",
                 "• `/pause` — Tạm dừng gửi tự động",

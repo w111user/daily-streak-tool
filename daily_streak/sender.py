@@ -30,7 +30,7 @@ from daily_streak.browser import (
 )
 from daily_streak.history import HistoryReadError, RunHistoryStore
 from daily_streak.lock import DEFAULT_STALE_LOCK_SECONDS, RunLock
-from daily_streak.models import DeliveryStatus, RecipientResult, RecipientStatus, RunSummary
+from daily_streak.models import DeliveryStatus, RecipientResult, RecipientStatus, RunSummary, SkipReason
 from daily_streak.navigation import navigate_to_messages
 from daily_streak.paths import get_data_dir
 from daily_streak.recipients import RecipientService, username_from_href
@@ -1299,6 +1299,7 @@ class TikTokSender:
                 delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT,
                 error_message=message,
                 elapsed_seconds=time.monotonic() - start_time,
+                skip_reason=SkipReason.NOT_ELIGIBLE.value,
             )
 
         try:
@@ -2944,7 +2945,43 @@ class TikTokSender:
                     "use force=True to send again."
                 ),
                 elapsed_seconds=0.0,
+                skip_reason=SkipReason.ALREADY_SENT_TODAY.value,
             )
+
+        # 1b. Same-day MANUALLY_CLOSED_UNKNOWN guard: matches RustTikTokAdapter parity
+        if not override_unresolved and hasattr(self, "state_store") and self.state_store and hasattr(self.state_store, "data_dir"):
+            from daily_streak.unconfirmed_resolution import (
+                UnconfirmedResolutionStore,
+                UnconfirmedStoreError,
+            )
+
+            try:
+                raw_uid = recipient.get("uid") or recipient.get("recipient_uid") or recipient.get("user_id")
+                closed_today = UnconfirmedResolutionStore(self.state_store.data_dir).is_closed_unknown_for_date(
+                    recipient_username=username,
+                    recipient_uid=str(raw_uid).strip() if raw_uid is not None else None,
+                    logical_date=daily_state.date,
+                    strict=True,
+                )
+            except UnconfirmedStoreError as exc:
+                logger.error("Corrupt unconfirmed resolution store (fail-closed): %s", exc)
+                raise HistoryReadError(f"Cannot verify unconfirmed resolution state: {exc}") from exc
+            if closed_today:
+                recipient_name = str(recipient.get("name") or "recipient")
+                return RecipientResult(
+                    recipient_name=recipient_name,
+                    username=username,
+                    selected_video=None,
+                    status=RecipientStatus.SKIPPED,
+                    delivery_status=DeliveryStatus.CONFIRMED_NOT_SENT,
+                    attempts=0,
+                    error_message=(
+                        f"Manually closed (unknown) for cycle {daily_state.date}; "
+                        "no same-day duplicate send permitted."
+                    ),
+                    elapsed_seconds=0.0,
+                    skip_reason=SkipReason.MANUALLY_CLOSED_UNKNOWN.value,
+                )
 
         # 2. Unresolved prior submission guard: ordinary force DOES NOT bypass this!
         # Requires explicit override_unresolved=True.
@@ -3001,6 +3038,7 @@ class TikTokSender:
                             "Use --override-unresolved to override."
                         ),
                         elapsed_seconds=0.0,
+                        skip_reason=SkipReason.UNRESOLVED_HOLD.value,
                     )
                 else:
                     logger.warning(

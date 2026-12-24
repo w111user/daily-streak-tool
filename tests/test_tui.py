@@ -612,7 +612,8 @@ class TuiTelegramNotificationTests(unittest.TestCase):
                     "Success: 1\n"
                     "Failed: 0\n"
                     "Unconfirmed: 0\n"
-                    "Skipped: 0"
+                    "Skipped: 0\n"
+                    f"Operation ID: {summary.operation_id}"
                 ),
             )
 
@@ -665,11 +666,14 @@ class TuiTelegramNotificationTests(unittest.TestCase):
             mock_bot.send_message.assert_awaited_once_with(
                 chat_id="target_chat_123",
                 text=(
-                    "Daily Streak Tool \u2014 batch completed\n"
+                    "Daily Streak Tool \u2014 batch completed with partial failures\n"
                     "Success: 1\n"
                     "Failed: 1\n"
                     "Unconfirmed: 1\n"
-                    "Skipped: 1"
+                    "Skipped: 1\n"
+                    f"Operation ID: {summary.operation_id}\n"
+                    "Skip reasons:\n"
+                    "- Unknown: 1"
                 ),
             )
 

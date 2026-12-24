@@ -21,7 +21,8 @@ from daily_streak.config import DEFAULT_CONFIG_PATH, load_config
 from daily_streak.daemon import DaemonService, create_daemon_service, create_sender, supports_kwarg
 from daily_streak.history import RunHistoryStore
 from daily_streak.lock import RunLock, RunLockedError
-from daily_streak.models import RunSummary
+from daily_streak.models import RunSummary, SkipReason, classify_skip_reason
+from daily_streak.notifications import _SKIP_REASON_LABELS_VI, format_manual_run_notification
 from daily_streak.paths import get_data_dir
 from daily_streak.schedule import next_run, schedule_from_config
 from daily_streak.state import DailyStateStore, PauseStore
@@ -431,6 +432,7 @@ class TelegramControllerV2:
             "• `/help` — Xem hướng dẫn và danh sách lệnh\n"
             "• `/status` — Trạng thái chi tiết (daemon, recipient, lịch gửi)\n"
             "• `/last` — Kết quả lượt gửi gần nhất từ lịch sử\n"
+            "• `/run-details <operation_id>` — Chi tiết kết quả & lý do bỏ qua (Operator/Owner)\n"
             "• `/next` — Lịch gửi tự động kế tiếp\n"
             "• `/streaks` — Xem và làm mới trạng thái streak TikTok\n"
             "• `/start` — Khởi động daemon scheduler\n"
@@ -454,6 +456,15 @@ class TelegramControllerV2:
     async def handle_status(self, update: Any, context: Any) -> None:
         """Handle /status command."""
         if not await self._check_permission(update, Role.VIEWER):
+            return
+
+        # In v2 systemd-scheduled deployments (no injected legacy daemon_service),
+        # delegate to the comprehensive dashboard that reads daily-streak.timer directly.
+        if self._daemon_service is None:
+            self._get_config()
+            text, reply_markup = await self.router.render_dashboard()
+            if update.message:
+                await update.message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
             return
 
         config = self._get_config()
@@ -558,6 +569,8 @@ class TelegramControllerV2:
         skipped = last.get("skipped", last.get("skipped_count", 0))
         trigger = last.get("trigger", "batch")
         setup_error = last.get("setup_error")
+        op_id = str(last.get("operation_id") or "").strip()
+        outcome = str(last.get("outcome") or "").strip()
 
         text = (
             "📋 *Kết quả lượt gửi gần nhất*\n\n"
@@ -569,6 +582,10 @@ class TelegramControllerV2:
             f"• *Chưa xác nhận:* `{unconfirmed}`\n"
             f"• *Bỏ qua:* `{skipped}`"
         )
+        if outcome:
+            text += f"\n• *Kết quả tổng thể:* `{sanitize_telegram_code(outcome)}`"
+        if op_id:
+            text += f"\n• *Operation ID:* `{sanitize_telegram_code(op_id)}`\n• *Chi tiết:* `/run-details {sanitize_telegram_code(op_id)}`"
         if setup_error:
             text += f"\n• *Lỗi khởi chạy:* `{setup_error}`"
 
@@ -641,6 +658,83 @@ class TelegramControllerV2:
         text, reply_markup = await self.router.render_history(page=1)
         if update.message:
             await update.message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+
+    async def handle_run_details(self, update: Any, context: Any) -> None:
+        """Handle /run_details and /run-details <operation_id> (OPERATOR/OWNER only)."""
+        if not await self._check_permission(
+            update,
+            Role.OPERATOR,
+            refresh_session=(not self._production_read_only_pilot),
+            action="cmd:run_details",
+        ):
+            return
+
+        config = self._get_config()
+        data_dir = get_data_dir(config, account_name=self.account_name)
+        store = RunHistoryStore(data_dir)
+
+        op_id = ""
+        if getattr(context, "args", None):
+            op_id = str(context.args[0]).strip()
+        elif getattr(update, "message", None) and getattr(update.message, "text", None):
+            parts = str(update.message.text).strip().split(maxsplit=1)
+            if len(parts) > 1:
+                op_id = parts[1].strip()
+
+        record: dict[str, Any] | None
+        if op_id:
+            record = store.find_by_operation_id(op_id)
+        else:
+            recent = store.load(limit=1, strict=False)
+            record = recent[-1] if recent else None
+
+        if not record:
+            not_found = (
+                f"Không tìm thấy lượt chạy với mã `{sanitize_telegram_code(op_id)}`."
+                if op_id
+                else "Chưa có dữ liệu lịch sử lượt chạy."
+            )
+            if update.message:
+                await update.message.reply_text(not_found, parse_mode="Markdown")
+            return
+
+        shown_op_id = str(record.get("operation_id") or "legacy")
+        outcome = str(record.get("outcome") or "unknown")
+        started_at = str(record.get("started_at") or "?")
+        results = record.get("results") if isinstance(record.get("results"), list) else []
+
+        lines = [
+            f"📋 *Chi tiết lượt chạy* `{sanitize_telegram_code(shown_op_id)}`",
+            f"• Kết quả: `{sanitize_telegram_code(outcome)}`",
+            f"• Bắt đầu: `{sanitize_telegram_code(started_at)}`",
+            (
+                f"• Thành công: `{int(record.get('success', 0) or 0)}` | "
+                f"Thất bại: `{int(record.get('failed', 0) or 0)}` | "
+                f"Chưa xác nhận: `{int(record.get('unconfirmed', 0) or 0)}` | "
+                f"Bỏ qua: `{int(record.get('skipped', 0) or 0)}`"
+            ),
+            "",
+        ]
+        for idx, item in enumerate(results[:30], 1):
+            if not isinstance(item, dict):
+                continue
+            uname = str(item.get("username") or item.get("recipient_name") or "unknown").lstrip("@")
+            st = str(item.get("status") or "unknown").lower()
+            if st == "skipped":
+                rk = classify_skip_reason(item).value
+                detail = _SKIP_REASON_LABELS_VI.get(rk, _SKIP_REASON_LABELS_VI[SkipReason.UNKNOWN.value])
+                lines.append(f"{idx}. `@{sanitize_telegram_code(uname)}` — SKIPPED ({detail})")
+            elif st == "success":
+                lines.append(f"{idx}. `@{sanitize_telegram_code(uname)}` — SUCCESS")
+            elif st == "unconfirmed":
+                lines.append(f"{idx}. `@{sanitize_telegram_code(uname)}` — UNCONFIRMED")
+            else:
+                lines.append(f"{idx}. `@{sanitize_telegram_code(uname)}` — {sanitize_telegram_code(st.upper())}")
+        if len(results) > 30:
+            lines.append(f"... và `{len(results) - 30}` người nhận khác.")
+
+        if update.message:
+            await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
     async def handle_failed(self, update: Any, context: Any) -> None:
         """Handle /failed command (read-only failure inspection)."""
@@ -3399,23 +3493,7 @@ class TelegramControllerV2:
                 else:
                     summary = await sender.send_daily_links()
 
-                if summary.setup_error:
-                    if str(summary.setup_error).startswith("RETRY_REJECTED:"):
-                        clean_reason = str(summary.setup_error).split("RETRY_REJECTED:", 1)[1].strip()
-                        clean_rej_target = str(dispatch_target or target_recipient or "").strip().lstrip("@")
-                        msg = f"⛔ *Từ chối gửi lại cho @{escape_telegram_markdown(clean_rej_target)}:*\n{clean_reason}"
-                    else:
-                        msg = f"❌ *Lỗi khởi chạy gửi link:*\n`{sanitize_telegram_code(summary.setup_error)}`"
-                else:
-                    clean_done_target = str(dispatch_target).strip().lstrip("@") if dispatch_target else ""
-                    target_note = f" cho `@{sanitize_telegram_code(clean_done_target)}`" if clean_done_target else ""
-                    msg = (
-                        f"✅ *Hoàn tất lượt gửi TikTok thủ công*{target_note}\n\n"
-                        f"• Thành công: `{summary.success_count}`\n"
-                        f"• Thất bại: `{summary.failed_count}`\n"
-                        f"• Chưa xác nhận: `{summary.unconfirmed_count}`\n"
-                        f"• Bỏ qua: `{summary.skipped_count}`"
-                    )
+                msg = format_manual_run_notification(summary, target_recipient=dispatch_target)
 
                 await self._send_telegram_message(chat_id=target_chat_id, text=msg, parse_mode="Markdown")
             except RunLockedError as exc:
@@ -3623,6 +3701,7 @@ class TelegramControllerV2:
         app.add_handler(CommandHandler(["next"], self.handle_next))
         app.add_handler(CommandHandler(["last"], self.handle_last))
         app.add_handler(CommandHandler(["history"], self.handle_history))
+        app.add_handler(CommandHandler(["run_details"], self.handle_run_details))
         app.add_handler(CommandHandler(["failed"], self.handle_failed))
         app.add_handler(CommandHandler(["recipients"], self.handle_recipients))
         app.add_handler(CommandHandler(["videos"], self.handle_videos))
@@ -3655,6 +3734,7 @@ class TelegramControllerV2:
             app.add_handler(MessageHandler(filters.Regex(r"^/add-owner(?:@\S+)?(?:\s|$)"), self.handle_add_owner))
             app.add_handler(MessageHandler(filters.Regex(r"^/remove-owner(?:@\S+)?(?:\s|$)"), self.handle_remove_owner))
             app.add_handler(MessageHandler(filters.Regex(r"^/video-health(?:@\S+)?(?:\s|$)"), self.handle_video_health))
+            app.add_handler(MessageHandler(filters.Regex(r"^/run-details(?:@\S+)?(?:\s|$)"), self.handle_run_details))
             app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_bulk_close_all_phrase))
         except Exception:
             pass
