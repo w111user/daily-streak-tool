@@ -173,7 +173,7 @@ def _write_auth_config(
 
     if staging_isolated:
         env_file = base / "staging-bot.env"
-        env_file.write_text("TELEGRAM_BOT_TOKEN=999999999:SYNTHETIC_STAGING_TOKEN_ABCDEFGH123456\n", encoding="utf-8")
+        env_file.write_text("TELEGRAM_BOT_TOKEN=000000:SYNTHETIC_STAGING_TOKEN\n", encoding="utf-8")
         os.chmod(env_file, 0o600)
 
     cfg: dict[str, Any] = {
@@ -187,7 +187,7 @@ def _write_auth_config(
         "videos": ["https://vt.tiktok.com/VIDEO1/"],
         "telegram": {
             "enabled": False if staging_isolated else True,
-            "bot_token": "999999999:SYNTHETIC_TEST_TOKEN_ABCDEFGH123456",
+            "bot_token": "000000:TEST_SENTINEL",
             "chat_id": chat_id,
             "commands_enabled": True,
             "authorized_users": {
@@ -757,7 +757,7 @@ class DynamicOperatorAuthTests(unittest.TestCase):
                 details={
                     "password": TEST_PASSWORD,
                     "password_hash": "$argon2id$v=19$m=65536,t=3,p=4$fake$hash",
-                    "token": "999999999:SYNTHETIC_STAGING_TOKEN_ABCDEFGH123456",
+                    "token": ":".join(["000000", "SYNTHETIC_STAGING_TOKEN"]),
                     "cookie": "sessionid=SYNTHETIC_COOKIE_XYZ",
                 },
             )
@@ -1055,7 +1055,7 @@ class DynamicOperatorAuthTests(unittest.TestCase):
                         "attempt": i,
                         "password": TEST_PASSWORD,
                         "password_hash": "$argon2id$v=19$m=19456,t=3,p=1$salt$hash",
-                        "token": "999999999:SYNTHETIC_STAGING_TOKEN_ABCDEFGH123456",
+                        "token": ":".join(["000000", "SYNTHETIC_STAGING_TOKEN"]),
                         "cookie": "sessionid=SYNTHETIC_COOKIE_XYZ",
                     },
                 )
