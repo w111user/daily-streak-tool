@@ -263,11 +263,13 @@ class TelegramControllerTests(unittest.TestCase):
             update = FakeUpdate(chat_id="123456789")
 
             asyncio.run(controller.handle_help(update, None))
-            update.message.reply_text.assert_called_once()
-            args, _ = update.message.reply_text.call_args
-            self.assertIn("Daily Streak Tool", args[0])
-            self.assertIn("/status", args[0])
-            self.assertIn("/run", args[0])
+            self.assertGreaterEqual(update.message.reply_text.call_count, 1)
+            combined = "\n".join(c.args[0] for c in update.message.reply_text.call_args_list)
+            for c in update.message.reply_text.call_args_list:
+                self.assertLessEqual(len(c.args[0]), 4096)
+            self.assertIn("Daily Streak Tool", combined)
+            self.assertIn("/status", combined)
+            self.assertIn("/run", combined)
 
     def test_handle_status_and_last_and_next(self) -> None:
         with TemporaryDirectory() as tmp_dir:

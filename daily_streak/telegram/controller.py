@@ -411,47 +411,39 @@ class TelegramControllerV2:
             await update.message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
 
     async def handle_help(self, update: Any, context: Any) -> None:
-        """Handle /help command."""
-        if not await self._check_permission(update, Role.VIEWER):
-            return
+        """Handle /help command with role-aware pagination from command_registry."""
+        from daily_streak.telegram.command_registry import render_help_pages
 
-        if self._production_read_only_pilot:
-            _, actual_role, _ = self.auth_manager.is_authorized(update, Role.VIEWER)
-            help_text, reply_markup = await self.router.render_help(
-                role=actual_role,
-                pilot_read_only=True,
-            )
+        is_auth, actual_role, _ = self.auth_manager.is_authorized(
+            update,
+            Role.VIEWER,
+            refresh_session=False,
+        )
+        chat = getattr(update, "effective_chat", None)
+        chat_type = str(getattr(chat, "type", "") or "").lower()
+
+        if not is_auth:
+            if chat_type != "private":
+                # Avoid leaking command details or spamming unauthorized group chats.
+                return
+            pages = render_help_pages(Role.UNAUTHORIZED)
             if update.message:
-                await update.message.reply_text(help_text, reply_markup=reply_markup, parse_mode="Markdown")
+                for page in pages:
+                    await update.message.reply_text(page, parse_mode="Markdown")
             return
 
-        help_text = (
-            "🤖 *Daily Streak Tool — Telegram Remote Controller*\n\n"
-            "Danh sách lệnh khả dụng:\n"
-            "• `/menu` — Mở Menu tương tác dạng nút bấm\n"
-            "• `/help` — Xem hướng dẫn và danh sách lệnh\n"
-            "• `/status` — Trạng thái chi tiết (daemon, recipient, lịch gửi)\n"
-            "• `/last` — Kết quả lượt gửi gần nhất từ lịch sử\n"
-            "• `/run-details <operation_id>` — Chi tiết kết quả & lý do bỏ qua (Operator/Owner)\n"
-            "• `/next` — Lịch gửi tự động kế tiếp\n"
-            "• `/streaks` — Xem và làm mới trạng thái streak TikTok\n"
-            "• `/start` — Khởi động daemon scheduler\n"
-            "• `/stop` — Dừng daemon scheduler\n"
-            "• `/pause` — Tạm dừng gửi tự động (giữ nguyên daemon)\n"
-            "• `/resume` — Tiếp tục gửi tự động (hủy tạm dừng)\n"
-            "• `/run` — Kích hoạt một lượt gửi thủ công ngay (xác nhận Inline)\n"
-            "• `/cancel-run` — Dừng an toàn lượt gửi đang diễn ra\n"
-            "• `/retry @username` — Thử lại cho một recipient bị lỗi\n"
-            "• `/failed` — Xem danh sách các recipient bị lỗi\n"
-            "• `/logs` — Xem nhật ký hệ thống gần nhất\n"
-            "• `/health` — Báo cáo sức khỏe các thành phần hệ thống\n"
-            "• `/backup` — Tạo bản sao lưu cấu hình & dữ liệu\n"
-            "• `/login <mật_khẩu>` — Xác thực phiên Operator (chat riêng)\n"
-            "• `/session` — Xem trạng thái phiên & quyền hạn hiện tại\n"
-            "• `/logout` — Đăng xuất phiên Operator hiện tại"
+        pages = render_help_pages(actual_role, pilot_read_only=self._production_read_only_pilot)
+        _, reply_markup = await self.router.render_help(
+            role=actual_role,
+            pilot_read_only=self._production_read_only_pilot,
         )
         if update.message:
-            await update.message.reply_text(help_text, parse_mode="Markdown")
+            last_idx = len(pages) - 1
+            for idx, page in enumerate(pages):
+                if idx == last_idx and self._production_read_only_pilot:
+                    await update.message.reply_text(page, reply_markup=reply_markup, parse_mode="Markdown")
+                else:
+                    await update.message.reply_text(page, parse_mode="Markdown")
 
     async def handle_status(self, update: Any, context: Any) -> None:
         """Handle /status command."""

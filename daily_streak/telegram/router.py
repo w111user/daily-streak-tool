@@ -2020,57 +2020,10 @@ class TelegramRouter:
         *,
         pilot_read_only: bool = False,
     ) -> tuple[str, Any]:
-        """Render /help user reference tailored to the caller's RBAC role and pilot policy."""
-        effective_role = Role.VIEWER if pilot_read_only else role
-        lines = [
-            "❓ *Hướng dẫn Sử dụng Telegram Remote Controller v2*\n",
-        ]
-        if pilot_read_only:
-            lines.append("🔒 *Chế độ hiện tại:* `PRODUCTION — READ-ONLY PILOT` _(các thao tác gửi/scheduler tạm khóa)_\n")
-        lines.extend([
-            "*Lệnh xem thông tin (Read-Only):*",
-            "• `/start` / `/menu` — Mở Menu tương tác dạng nút bấm",
-            "• `/status` — Dashboard tổng quan hệ thống",
-            "• `/health` — Kiểm tra sức khỏe các thành phần",
-            "• `/history` — Xem lịch sử các lượt gửi gần nhất",
-            "• `/last` — Kết quả lượt gửi gần nhất",
-            "• `/recipients` — Xem danh sách tài khoản nhận",
-            "• `/videos` — Danh sách video trong kho & trạng thái sức khỏe",
-            "• `/video-health` — Tổng quan sức khỏe video & lịch sử chuyển đổi",
-            "• `/unconfirmed` — Danh sách hold UNCONFIRMED (`stats`, `manage`, `groups`, `all`, `<attempt_id>`)",
-            "• `/failed` — Xem danh sách các recipient bị lỗi",
-            "• `/streaks` — Xem trạng thái streak TikTok đã lưu",
-            "• `/next` — Lịch gửi tự động kế tiếp",
-            "• `/version` — Thông tin phiên bản",
-            "• `/login <mật_khẩu>` — Xác thực phiên Operator (chỉ trong chat riêng)",
-            "• `/session` — Xem trạng thái phiên & quyền hạn hiện tại",
-            "• `/logout` — Đăng xuất phiên Operator hiện tại",
-            "• `/whoami` — Xem User ID, Chat ID và quyền hạn của bạn",
-        ])
-        if effective_role >= Role.OPERATOR:
-            lines.extend([
-                "\n*Lệnh vận hành (Operator & Owner):*",
-                "• `/run` — Khởi chạy gửi link thủ công (xác nhận 60s)",
-                "• `/run-details <operation_id>` — Xem chi tiết kết quả/lý do bỏ qua từng người nhận",
-                "• `/cancel-run` — Dừng an toàn lượt gửi đang diễn ra",
-                "• `/retry @username` — Thử lại cho một recipient bị lỗi",
-                "• `/pause` — Tạm dừng gửi tự động",
-                "• `/resume` — Tiếp tục gửi tự động",
-                "• `/scheduler-start` — Bật `daily-streak.timer`",
-                "• `/logs` — Xem nhật ký hệ thống gần nhất",
-            ])
-        if effective_role >= Role.OWNER:
-            lines.extend([
-                "\n*Lệnh quản trị (Chỉ dành cho Owner):*",
-                "• `/owners` — Xem danh sách Owner đã cấu hình",
-                "• `/add-owner <user_id>` — Thêm Owner mới (xác nhận 2 bước)",
-                "• `/remove-owner <user_id>` — Gỡ Owner (bảo vệ Owner cuối cùng)",
-                "• `/unconfirmed resolve <attempt_id>` — Xử lý hold UNCONFIRMED (Reconcile / Đóng / Retry 1 lần)",
-                "• `/unconfirmed manage` — Quản lý hàng loạt theo nhóm video hoặc ALL (xác nhận 2 bước, không bulk retry)",
-                "• `/stop` — Tắt `daily-streak.timer`",
-                "• `/backup` — Tạo bản sao lưu cấu hình & dữ liệu",
-            ])
-        return "\n".join(lines), back_to_main_keyboard()
+        """Render /help user reference from the centralized role-aware command registry."""
+        from daily_streak.telegram.command_registry import render_help_text
+
+        return render_help_text(role, pilot_read_only=pilot_read_only), back_to_main_keyboard()
 
     # -------------------------------------------------------------------------
     # Actions & Mutations

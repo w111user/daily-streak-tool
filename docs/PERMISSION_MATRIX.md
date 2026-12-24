@@ -1,31 +1,38 @@
-# Telegram Controller V2 — RBAC Permission Matrix
+# Telegram Controller V2 — Ma trận Phân quyền (RBAC) — v2.6.2 RC1
 
-All Telegram commands and inline callback queries enforce **server-side RBAC authorization at execution time**. UI menus adapt per role, and hidden buttons remain inaccessible even if forged callback payloads are submitted.
+Tất cả lệnh Telegram và `CallbackQuery` đều thực thi **kiểm tra quyền server-side tại thời điểm chạy**. Menu và `/help` tự động lọc theo quyền, nhưng việc ẩn nút bấm không bao giờ thay thế kiểm tra authorization phía server.
 
-## Role Definitions
+## Vai trò (Roles)
 
-| Role | Source | Lifetime |
+| Vai trò | Nguồn xác thực | Thời hạn |
 |---|---|---|
-| `UNAUTHORIZED` | Outside configured chat (unless private DM `/login` eligibility) or invalid/corrupt config (fail-closed) | N/A |
-| `VIEWER` | Unauthenticated member of configured operational group or static `viewers` list | Static / default group read-only |
-| `OPERATOR` | Dynamic session via private DM `/login` (or static `operators` list) | Temporary (`60m` idle / `12h` max) |
-| `OWNER` | Numeric IDs in `telegram.authorized_users.owners` (always takes precedence over `OPERATOR`) | Permanent until explicitly removed |
+| `UNAUTHORIZED` | Ngoài chat vận hành (trừ `/login` trong chat riêng) hoặc cấu hình lỗi (fail-closed) | N/A |
+| `VIEWER` | Thành viên hợp lệ của nhóm vận hành hoặc danh sách `viewers` | Read-only mặc định |
+| `OPERATOR` | Phiên động qua `/login` trong chat riêng (hoặc danh sách tĩnh `operators`) | Tạm thời (`60m` idle / `12h` tuyệt đối) |
+| `OWNER` | Numeric Telegram User ID trong `telegram.authorized_users.owners` (ưu tiên cao hơn `OPERATOR`) | Vĩnh viễn đến khi bị gỡ |
 
-## Command & Callback Matrix
+## Ma trận Lệnh & Callback
 
-| Feature / Command | Callback(s) | Minimum Role | Notes |
+| Lệnh / Tính năng | Callback liên quan | Quyền tối thiểu | Ghi chú |
 |---|---|---|---|
-| `/whoami` | — | **ALL** (`UNAUTHORIZED`+) | Shows caller ID, chat ID, and resolved role; never refreshes sessions |
-| `/login` | — | DM Eligible Users | Private 1-on-1 DM only; group submissions rejected |
-| `/session`, `/logout` | — | `VIEWER` | Non-refreshing session inspection and revocation |
-| `/start`, `/menu`, `/help` | `menu:*`, `page:*` | `VIEWER` | Menu buttons filtered to caller's role |
-| `/status`, `/health`, `/history`, `/last`, `/recipients`, `/videos`, `/failed`, `/next`, `/version` | `menu:status`, `menu:health`, etc. | `VIEWER` | Read-only operational views |
-| `/streaks` | `menu:streaks` | `VIEWER` | Cached streak view |
-| Streak Refresh | `streaks_refresh` | `OPERATOR` | Triggers live TikTok streak fetch (`RunLock` / `StreakLock` safe) |
-| `/run`, `/cancel-run` | `menu:run_preview`, `run_confirm:*`, `run_cancel:*`, `run_cancel_active` | `OPERATOR` | 60s single-use token bound to actor, chat, action |
-| `/retry` | `menu:failed`, `retry_select:*`, `retry_confirm:*`, `retry_cancel:*` | `OPERATOR` | Strict `confirmed_not_sent` + UID binding + post-lock revalidation |
-| `/pause`, `/resume`, `/scheduler-start` | `scheduler_pause`, `scheduler_resume`, `scheduler_start` | `OPERATOR` | Systemd allowlisted unit controls + durable `PauseStore` |
-| `/logs` | `menu:logs` | `OPERATOR` | Secret-redacted tail of controller/sender logs |
-| `/stop`, `/scheduler-stop` | `menu:stop_preview`, `stop_confirm:*`, `stop_cancel:*` | `OWNER` | Two-step confirmation to stop systemd timer |
-| `/backup` | `menu:backup_preview`, `backup_confirm:*` | `OWNER` | Config & state archive creation |
-| `/owners`, `/add-owner`, `/remove-owner` | `owner_add_confirm:*`, `owner_add_cancel:*`, `owner_remove_confirm:*`, `owner_remove_cancel:*` | `OWNER` | Two-step confirmation, last-Owner protection, audit logged |
+| `/whoami` | — | **ALL** (`UNAUTHORIZED`+) | Hiển thị ID, Chat ID và vai trò; không làm mới phiên |
+| `/login <mật_khẩu>` | — | DM eligible | **Chỉ chat riêng (private DM)**; từ chối trong group |
+| `/help` | — | `UNAUTHORIZED` (private) / `VIEWER` | Lọc theo vai trò từ `command_registry.py` |
+| `/session`, `/logout` | — | `VIEWER` | Kiểm tra hoặc thu hồi phiên Operator |
+| `/start`, `/menu` | `menu:*`, `page:*` | `VIEWER` | Onboarding menu theo quyền (không bật daemon ở chế độ systemd v2) |
+| `/status` (`/dashboard`), `/health`, `/history`, `/last`, `/recipients`, `/videos`, `/video-health`, `/failed`, `/next`, `/version` | `menu:*`, `videos:*`, `history:*` | `VIEWER` | Read-only; `/status` đọc trực tiếp `daily-streak.timer` |
+| `/streaks` | `menu:streaks` | `VIEWER` | Xem dữ liệu streak đã lưu |
+| `/unconfirmed`, `/unconfirmed stats`, `/unconfirmed <attempt_id>` | `unconf_page:*`, `unconf_detail:*` | `VIEWER` | Read-only |
+| Làm mới streak | `streaks_refresh` | `OPERATOR` | Quét lại streak TikTok (an toàn với lock) |
+| `/run`, `/cancel-run` | `run_confirm:*`, `run_cancel:*`, `run_cancel_active` | `OPERATOR` | Token dùng 1 lần (60s) |
+| `/run-details [operation_id]` | — | `OPERATOR` | Chi tiết từng recipient và lý do `SKIPPED` |
+| `/retry @username` | `retry_select:*`, `retry_confirm:*`, `retry_cancel:*` | `OPERATOR` | Chỉ `confirmed_not_sent`, ràng buộc UID, kiểm tra lại sau lock |
+| `/pause`, `/resume`, `/scheduler-start` | `scheduler_pause`, `scheduler_resume`, `scheduler_start` | `OPERATOR` | `PauseStore` và bật `daily-streak.timer` |
+| `/logs` | `menu:logs` | `OPERATOR` | Tail log đã che bí mật |
+| `/stop`, `/scheduler-stop` | `stop_confirm:*`, `stop_cancel:*` | `OWNER` | Xác nhận 60s để dừng `daily-streak.timer` |
+| `/backup` | `backup_confirm:*` | `OWNER` | Tạo bản sao lưu cấu hình & dữ liệu |
+| Reset Video Health | `vh_reset_preview:*`, `vh_reset_confirm:*` | `OWNER` | Xác nhận 2 bước |
+| `/unconfirmed manage`, `/unconfirmed groups`, `/unconfirmed all`, `/unconfirmed resolve <attempt_id>` | `unconf_grp_*`, `unconf_all_*`, `unconf_close_*`, `unconf_retry_*` | `OWNER` | Xác nhận 2 bước + `ForceReply` cho `CLOSE ALL <N>`; không có bulk retry |
+| `/owners`, `/add-owner`, `/remove-owner` | `owner_add_confirm:*`, `owner_remove_confirm:*` | `OWNER` | Xác nhận 2 bước, bảo vệ Owner cuối cùng, ghi audit |
+
+Xem danh mục lệnh chi tiết tại [TELEGRAM_COMMANDS.md](TELEGRAM_COMMANDS.md).
