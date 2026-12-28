@@ -1,90 +1,82 @@
-# Daily Streak Engine (Native Rust HTTP Engine)
+# Daily Streak Engine v3.0.0 (Native Rust WebSocket Engine)
 
-High-performance, resource-efficient, native Rust HTTP engine for TikTok Direct Messaging and Daily Streak automation.
+High-performance, resource-efficient, native Rust engine (`rust_wss`) for TikTok Direct Messaging and Daily Streak automation.
 
-Eliminates Chromium, Playwright, DOM rendering, and browser lifecycle management from the production execution path.
+Eliminates Chromium, Playwright, DOM rendering, and browser lifecycle management from the `rust_wss` execution path.
 
 ---
 
 ## 1. Overview & Capabilities
 
-- **Lightweight:** Single statically linked/stripped binary (~3.1 MB on ARM64, ~3.5 MB on x86_64). Peak runtime RSS < 25 MiB.
-- **Pure HTTP/Protobuf:** Directly interacts with TikTok Passport, User Profile, Streaks Protobuf, and IM Conversation APIs.
-- **Strict Delivery Verification:** Implements a fail-closed delivery state machine. Never assumes HTTP 200 is delivery; reconciles against conversation history. Never retries an `UNCONFIRMED` message.
-- **Embedded & Production Ready:** Cross-compiled for ARM64 (`aarch64-unknown-linux-gnu`) targeting Armbian Linux on Amlogic S805X SmartBoxes (794 MiB RAM, 4 CPU cores, GLIBC 2.41).
+- **Lightweight:** Single stripped binary (`~3.1 MB` on ARM64, `~3.5 MB` on x86_64). Peak runtime RSS `< 25 MiB`.
+- **Native Frontier WebSocket & HTTP/Protobuf:** Sends Native Video Cards (`message_type=8`, `aweType: 800`) via TikTok Frontier Gateway (`wss://im-ws-sg.tiktok.com/ws/v2`: outer `FrontierFrame` Service `5` / Method `10004`, inner `ImEnvelope` Service `100` / Method `10004`, nested Service `609` Field `100`). Uses pure-Rust TLS (`rustls`, no OpenSSL dependency) and a custom zero-overhead Protobuf codec (`src/proto.rs`).
+- **Strict Fail-Closed Delivery Verification:** Correlates ACK (`seq_id`, outer header `code == "0"`, `ImAckEnvelope.status_code == 0`, `client_message_id`, `server_message_id > 0`, `s609.status_code == 0`), then polls conversation history up to 4 times (`500ms, 1000ms, 1500ms, 2000ms` backoff). Never retries `UNCONFIRMED` or `ACKNOWLEDGED_UNCONFIRMED`.
+- **Guards:** Enforces `dry_run` non-mutation (0 WS frames transmitted), dual-layer Photo Mode rejection (`/photo/`), and `validate_context` (`device_id` resolution).
+- **Embedded & Production Ready:** Cross-compiled for ARM64 (`aarch64-unknown-linux-gnu`) targeting low-RAM Linux SBCs (e.g., Armbian SmartBox 2).
 
 ---
 
 ## 2. Architecture & Modules
 
-```
+```text
 rust-engine/
 ├── .cargo/
 │   └── config.toml      # Cross-compilation linker setup for aarch64
-├── Cargo.toml
+├── Cargo.toml           # daily-streak-engine v3.0.0
+├── Cargo.lock
 ├── README.md
 ├── src/
 │   ├── account.rs       # /passport/web/account/info/ session validation
-│   ├── conversation.rs  # /v1/message/get_by_conversation history retrieval
-│   ├── delivery.rs      # Delivery state machine & reconciliation engine
+│   ├── ack.rs           # Service 609 ACK correlation and verification
+│   ├── conversation.rs  # get_by_conversation & get_by_user_combo pagination
+│   ├── delivery.rs      # Fail-closed delivery state machine & dry-run guard
+│   ├── frontier.rs      # Outer FrontierFrame (Service 5 / Method 10004) codec
+│   ├── im_envelope.rs   # Inner ImEnvelope / ImAckEnvelope (Service 100) codec
 │   ├── ipc.rs           # JSON-Lines IPC daemon over stdin/stdout
 │   ├── lib.rs           # Crate library root
-│   ├── main.rs          # CLI binary & daemon entrypoint
+│   ├── main.rs          # CLI binary & IPC entrypoint
+│   ├── message.rs       # SendMessageRequest (Native Video Card type 8)
 │   ├── proto.rs         # Zero-overhead Protobuf wire codec (varints, messages)
 │   ├── recipient.rs     # /tiktok/v1/im/user/profile/ authoritative UID resolution
-│   ├── session.rs       # Cookie jar parser (Playwright array or dictionary)
+│   ├── session.rs       # Cookie jar parser (Playwright array, storageState, map)
 │   ├── streak.rs        # /tiktok/v1/im/streaks/get status reader
-│   ├── transport.rs     # rustls-based HTTP client with timeouts & connection pooling
-│   └── types.rs         # Strongly typed models, statuses, and error definitions
-└── tests/
-    ├── delivery_state_tests.rs
-    ├── ipc_tests.rs
-    ├── proto_tests.rs
-    └── session_tests.rs
+│   ├── transport.rs     # rustls HTTP client with timeouts & error classification
+│   ├── types.rs         # Strongly typed models, statuses, and errors
+│   └── websocket.rs     # Frontier WSS client (ttwid validation, send_video_card)
+└── tests/               # 15 integration test suites (146 tests)
 ```
 
 ---
 
 ## 3. Building & Testing
 
-### Development Host (x86_64)
+### Development Host (`x86_64` or native `ARM64`)
 ```bash
-# Run unit and integration tests
 cargo test
-
-# Build optimized release binary
+cargo clippy --all-targets -- -D warnings
 cargo build --release
 ```
-Binary located at: `target/release/daily-streak-engine`
+Binary: `target/release/daily-streak-engine`
 
-### Cross-Compilation for ARM64 (S805X SmartBox)
+### Cross-Compilation for ARM64
 Requires `aarch64-linux-gnu-gcc` linker.
 ```bash
 cargo build --release --target aarch64-unknown-linux-gnu
 ```
-Binary located at: `target/aarch64-unknown-linux-gnu/release/daily-streak-engine`
+Binary: `target/aarch64-unknown-linux-gnu/release/daily-streak-engine`
 
 ---
 
-## 4. CLI Usage
+## 4. Standalone CLI Usage
 
-### Check Session
 ```bash
+./target/release/daily-streak-engine --version
 ./target/release/daily-streak-engine check-session cookies.json
-```
-
-### Read Streaks
-```bash
 ./target/release/daily-streak-engine read-streaks cookies.json
-```
-
-### Resolve Recipient UIDs
-```bash
 ./target/release/daily-streak-engine resolve-recipients cookies.json 7012345678901234567
-```
-
-### IPC Daemon Mode
-```bash
+./target/release/daily-streak-engine check-ws cookies.json
+./target/release/daily-streak-engine scan-conversations cookies.json
+./target/release/daily-streak-engine get-messages cookies.json
 ./target/release/daily-streak-engine --ipc
 ```
 
@@ -92,56 +84,55 @@ Binary located at: `target/aarch64-unknown-linux-gnu/release/daily-streak-engine
 
 ## 5. IPC Protocol (JSON Lines)
 
-The engine daemon reads JSON commands from `stdin` and writes JSON responses to `stdout` (one JSON line per command). Diagnostics and tracing logs are strictly written to `stderr`.
+Reads one JSON command per line from `stdin` and writes one JSON response per line to `stdout`. All `tracing` logs go strictly to `stderr`.
 
-### `ping`
-**Request:**
+**Supported IPC commands (`src/ipc.rs`):**
+- `ping`
+- `shutdown`
+- `check_session`
+- `validate_context` *(alias: `check_context`)*
+- `check_ws`
+- `resolve_recipients`
+- `read_streaks`
+- `get_messages`
+- `scan_conversations` *(alias: `discover_recipients`)*
+- `get_conversations_page`
+- `send_message` *(alias: `send_video_card` — dispatches via WebSocket `execute_send_ws`)*
+
+### Example: `ping`
 ```json
 {"id": 1, "cmd": "ping"}
 ```
-**Response:**
 ```json
 {"id": 1, "ok": true, "result": {"pong": true}}
 ```
 
-### `check_session`
-**Request:**
-```json
-{"id": 2, "cmd": "check_session", "cookies_path": "/path/to/cookies.json"}
-```
-**Response:**
-```json
-{"id": 2, "ok": true, "result": {"user_id": "69123456789", "username": "alice", "screen_name": "Alice", "is_login": true}}
-```
-
-### `send_message`
-**Request:**
+### Example: `send_message` (synthetic data)
 ```json
 {
   "id": 3,
   "cmd": "send_message",
   "cookies_path": "/path/to/cookies.json",
-  "target_username": "huylong276",
-  "candidate_uids": ["70123456789"],
+  "target_username": "example_tiktok_user",
+  "candidate_uids": ["1234567890123456789"],
   "video_item_id": "7412345678901234567",
   "author_name": "creator",
   "video_title": "streak video",
-  "dry_run": false
+  "dry_run": true
 }
 ```
-**Response:**
 ```json
 {
   "id": 3,
   "ok": true,
   "result": {
-    "recipient_username": "huylong276",
-    "recipient_uid": "70123456789",
-    "status": "VERIFIED",
-    "client_message_id": "a9e6d97c-9b84-4fe1-b3eb-38c26bb4dc9a",
-    "server_message_id": 98765432101234,
+    "recipient_username": "example_tiktok_user",
+    "recipient_uid": "1234567890123456789",
+    "status": "SKIPPED",
+    "client_message_id": "00000000-0000-4000-8000-000000000000",
+    "server_message_id": null,
     "timestamp_ms": 1730000000000,
-    "detail": "Message verified in conversation history"
+    "detail": "Dry-run validation succeeded without sending"
   }
 }
 ```

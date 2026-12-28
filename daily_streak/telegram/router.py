@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 from zoneinfo import ZoneInfo
 
+from daily_streak import __version__
 from daily_streak.cli import configured_recipients, configured_videos
 from daily_streak.history import HistoryReadError, RunHistoryStore
 from daily_streak.live_observer import (
@@ -2004,7 +2005,7 @@ class TelegramRouter:
         acc_desc = sanitize_telegram_code(self.account_name or "default")
         text = (
             "ℹ️ *Thông tin Phiên bản Hệ thống*\n\n"
-            "• *Ứng dụng:* `Daily Streak Tool v2.4.0rc1 (Telegram Controller v2)`\n"
+            f"• *Ứng dụng:* `Daily Streak Tool v{sanitize_telegram_code(__version__)} (Telegram Controller v2)`\n"
             f"• *Đường dẫn cấu hình:* `{cfg_resolved}`\n"
             f"• *Delivery Engine:* `{engine_name}`\n"
             f"• *Python Version:* `{py_ver}`\n"

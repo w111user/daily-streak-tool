@@ -1,4 +1,6 @@
-# V2.5 — Automatic Video Failover & UNCONFIRMED Management
+# Daily Streak Tool v3.0.0 — Automatic Video Failover & UNCONFIRMED Management
+
+> Tài liệu mô tả hợp nhất cơ chế `VideoHealthManager` (giới thiệu từ V2.5) và quản lý `UNCONFIRMED` 3 cấp độ (V2.5–V2.6.2) trong **Daily Streak Tool v3.0.0**. `VideoHealthManager` hiện tích hợp trực tiếp vào `RustTikTokAdapter` (`rust_wss`) và các lệnh Telegram `/videos`, `/video-health`.
 
 ## 1. Automatic Video Failover & Video Health Monitor
 
@@ -49,7 +51,7 @@ Original `observer_attempt_*.json` records are **never** modified or deleted.
 | `B. CLOSE WITHOUT RETRY` (2-step) | Denied | Denied | Allowed |
 | `C. AUTHORIZE ONE RETRY` (2-step, 60s token) | Denied | Denied | Allowed |
 
-No bulk clear or bulk retry actions exist.
+No bulk retry action exists; bulk `CLOSE WITHOUT RETRY` requires explicit 2-step + `ForceReply` confirmation as described in Section 3 below.
 
 ### Resolution Semantics
 - **RECONCILE**: runs read-only verification; `verified` writes authoritative `AttemptStore.save_manual_verification(...)`; `confirmed_not_sent` records disposition without mutating original attempt; `inconclusive` preserves `UNCONFIRMED`.
@@ -69,12 +71,14 @@ Three management levels are available through `/unconfirmed` (`Manage UNCONFIRME
 | Feature | Viewer | Operator | Owner |
 |---|:---:|:---:|:---:|
 | View UNCONFIRMED list & stats | Yes | Yes | Yes |
-| View video groups & group details | Yes | Yes | Yes |
-| View ALL warning preview | Yes | Yes | Yes |
+| View video groups & group details (direct subcommand) | Yes | Yes | Yes |
+| View ALL warning preview (direct subcommand; no confirm token) | Yes | Yes | Yes |
 | Reconcile group / Reconcile ALL | No | No | Yes |
 | Close group / Close ALL (`CLOSE ALL <N>`) | No | No | Yes |
 | Authorize individual one-time retry | No | No | Yes |
 | Bulk retry (group or ALL) | Never | Never | Never |
+
+> **Lưu ý về hiển thị `/help`:** Trong `command_registry.py`, các subcommand `/unconfirmed manage`, `/unconfirmed groups`, `/unconfirmed all`, và `/unconfirmed resolve <attempt_id>` được phân nhóm hiển thị cho **`OWNER`** (vì mọi hành động thay đổi trạng thái đều yêu cầu quyền `OWNER`). Kiểm tra quyền thực tế vẫn chạy server-side tại thời điểm nhận lệnh và callback.
 
 ### Confirmation & Stale-Selection Protection
 - Every bulk confirmation token is single-use, expires after **60 seconds**, and binds `(owner_id, chat_id, action, scope, canonical_video_id, exact attempt_ids)`.

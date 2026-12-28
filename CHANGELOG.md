@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.0.0] - Unreleased *(Preparing on `release/v3.0.0`)*
+
+> **Lý do nâng cấp Major Version (SemVer):** Phiên bản **3.0.0** thống nhất toàn bộ metadata đóng gói (từ `2.4.0rc1` / `2.4.0-rc.1` lên `3.0.0`) và đánh dấu việc hợp nhất kiến trúc **Đa Engine (`rust_wss` Native WebSocket + `playwright` Chromium)**, **Telegram Controller V2** (RBAC, Dynamic Operator Auth Argon2id, Self-Service Multi-Owner Management), **`VideoHealthManager`**, quản lý **`UNCONFIRMED`** 3 cấp độ và vận hành **systemd user timer** thành một nền tảng hoàn chỉnh.
+
+### Added
+- **Viết lại hoàn toàn `README.md` (tiếng Việt + thuật ngữ kỹ thuật tiếng Anh chuẩn):** Bao gồm 2 sơ đồ kiến trúc Mermaid (`flowchart TB` hệ thống và `flowchart LR` luồng chọn engine/gửi tin fail-closed), bảng so sánh `rust_wss` vs `playwright`, danh mục lệnh CLI/Telegram xác minh từ mã nguồn, hướng dẫn systemd/SmartBox, quản lý trạng thái, bảo mật và hướng dẫn nâng cấp `v2.6.2 → v3.0.0`.
+- **Hợp nhất các tính năng đã phát triển từ v2.4–v2.6.2:** Rust Native WebSocket Engine (`rust_wss`), dry-run non-mutation guard, Photo Mode guard, `device_context.json` 5 tầng, UID-anchored username auto-repair, Telegram Controller V2 (`command_registry.py`, role-aware `/help`), Dynamic Operator Auth (Argon2id), Self-Service Multi-Owner Management, `VideoHealthManager`, quản lý `UNCONFIRMED` (Individual / Group / ALL + `ForceReply`), và đồng bộ rollover chu kỳ ngày.
+
+### Changed
+- **Thống nhất phiên bản về `3.0.0`:**
+  - `pyproject.toml`: `version = "3.0.0"`
+  - `daily_streak/__init__.py`: `__version__ = "3.0.0"`
+  - `rust-engine/Cargo.toml` & `rust-engine/Cargo.lock`: `daily-streak-engine` `version = "3.0.0"`
+  - `daily_streak/telegram/router.py`: `/version` đọc động từ `daily_streak.__version__` thay vì chuỗi cứng `v2.4.0rc1`.
+  - Cập nhật kiểm thử tương ứng tại `tests/test_cli.py` và `tests/test_telegram_controller_v2.py`.
+- **Đồng bộ tài liệu đi kèm:** Cập nhật `docs/INSTALLATION.md`, `docs/UPGRADE_AND_MIGRATION.md`, `docs/TELEGRAM_COMMANDS.md`, `docs/PERMISSION_MATRIX.md`, `docs/VIDEO_FAILOVER_AND_UNCONFIRMED_MANAGEMENT.md` và `rust-engine/README.md` khớp chính xác với mã nguồn hiện tại.
+
+### Fixed
+- Đính chính thông tin trong `docs/INSTALLATION.md` (`Python >= 3.10`, `telegram.bot_token` đọc từ `config.json` thay vì biến môi trường, lưu ý POSIX `fcntl`), xóa mâu thuẫn mô tả bulk action trong `docs/VIDEO_FAILOVER_AND_UNCONFIRMED_MANAGEMENT.md`, và thay username mẫu trong `rust-engine/README.md` bằng dữ liệu giả lập an toàn (`example_tiktok_user`).
+
+---
+
 ## [v2.6.2-rc.1] - 2026-12-24 *(Pre-release)*
 
 > Lưu ý đóng gói: Git tag/release là `v2.6.2-rc.1`, trong khi Python distribution metadata trong `pyproject.toml` vẫn giữ `2.4.0rc1` để bảo toàn tính tương thích.

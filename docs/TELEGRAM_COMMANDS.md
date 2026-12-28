@@ -1,6 +1,6 @@
-# Tài liệu Lệnh Telegram — Daily Streak Tool v2.6.2 RC1
+# Tài liệu Lệnh Telegram — Daily Streak Tool v3.0.0
 
-> **Trạng thái:** Bản Pre-release (`v2.6.2-rc.1`, Python distribution metadata `2.4.0rc1`).  
+> **Trạng thái:** Phiên bản **`3.0.0`** (đang chuẩn bị trên nhánh `release/v3.0.0`).
 > Nguồn sự thật duy nhất (single source of truth) của mọi lệnh và phân quyền nằm tại `daily_streak/telegram/command_registry.py` và kiểm tra server-side trong `daily_streak/telegram/controller.py`.
 
 ---

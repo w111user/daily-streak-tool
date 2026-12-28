@@ -1,12 +1,13 @@
-# Daily Streak Tool — Installation Guide
+# Daily Streak Tool v3.0.0 — Installation Guide
 
-This guide covers clean installation for a new deployment of Daily Streak Tool with Telegram Controller V2 and Dynamic Operator Authentication.
+This guide covers clean installation for a new deployment of **Daily Streak Tool v3.0.0** with dual delivery engines (`rust_wss` / `playwright`), Telegram Controller V2, and Dynamic Operator Authentication.
 
 ## 1. Prerequisites
 
-- Python `>= 3.12`
-- Rust toolchain (only if building `daily-streak-engine` from `rust-engine/`)
+- Python `>= 3.10` (recommended `3.12+`; verified on Python `3.13`)
+- Rust toolchain (`edition 2021`, `cargo`) only if building `daily-streak-engine` from `rust-engine/` (uses pure-Rust `rustls`, no OpenSSL required; `aarch64-linux-gnu-gcc` only for ARM64 cross-compilation)
 - Systemd user session (`systemctl --user`) for scheduled timer/service execution on Linux
+- POSIX OS (Linux/macOS; Windows users should run under WSL) for Telegram Controller V2, `VideoHealthManager`, and `UnconfirmedResolutionStore`, which rely on `fcntl.flock`
 - A dedicated Telegram Bot token from `@BotFather` and a target Telegram group/supergroup chat ID
 
 ## 2. Install into an isolated virtual environment
@@ -14,22 +15,37 @@ This guide covers clean installation for a new deployment of Daily Streak Tool w
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install --upgrade pip
-.venv/bin/pip install -e ".[telegram]"
+.venv/bin/pip install -e ".[telegram,tui]"
 ```
 
-For production/release wheel installs:
+For release wheel installs:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install --no-cache-dir daily_streak_tool-*.whl
+.venv/bin/pip install --no-cache-dir daily_streak_tool-3.0.0-py3-none-any.whl "python-telegram-bot>=21.0" "argon2-cffi>=23.1.0"
 ```
 
-Optional Rust delivery engine build (`rust-engine/`):
+Only install Playwright Chromium if you plan to use `engine.mode = "playwright"`:
+
+```bash
+.venv/bin/playwright install chromium
+```
+
+Build the optional Rust native delivery engine (`rust-engine/`):
 
 ```bash
 cd rust-engine
 cargo build --release
 ```
+
+Cross-compile for ARM64 (`aarch64-unknown-linux-gnu`):
+
+```bash
+cd rust-engine
+cargo build --release --target aarch64-unknown-linux-gnu
+```
+
+If `daily-streak-engine` is stored outside standard discovery paths, set `DAILY_STREAK_ENGINE_BIN=/path/to/daily-streak-engine` (or `engine.binary_path` in `config.json`).
 
 ## 3. Create independent instance configuration
 
@@ -43,13 +59,22 @@ chmod 700 session data
 ```
 
 Fill in only your instance's non-default values in `config.json`:
-- `telegram.bot_token` (or inject via systemd `EnvironmentFile` with mode `0600`)
+- `telegram.bot_token` (**read strictly from `config.json`**, not from `TELEGRAM_BOT_TOKEN` env var — protect `config.json` with `chmod 600`)
 - `telegram.chat_id` (target operational group chat ID, e.g. `"-100..."`)
 - `telegram.enabled: true` and `telegram.commands_enabled: true`
 - `recipients` and `videos`
 - Place your TikTok session export at `session/cookies.json` (`chmod 600`)
 
-## 4. Validate setup before starting services
+## 4. Validate session context & setup before starting services
+
+For `rust_wss` mode, discover and validate `device_context.json` (`0600`) without sending messages:
+
+```bash
+.venv/bin/streak --config config.json session recover-device
+.venv/bin/streak --config config.json session validate
+```
+
+Run offline diagnostics:
 
 ```bash
 .venv/bin/streak --config config.json doctor --json

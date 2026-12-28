@@ -1,6 +1,6 @@
 [package]
 name = "daily-streak-engine"
-version = "2.4.0-rc.1"
+version = "3.0.0"
 edition = "2021"
 authors = ["Daily Streak Team"]
 description = "Native Rust HTTP engine for TikTok Direct Messaging and Daily Streak automation"

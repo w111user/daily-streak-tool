@@ -1,4 +1,4 @@
-# Telegram Controller V2 — Ma trận Phân quyền (RBAC) — v2.6.2 RC1
+# Telegram Controller V2 — Ma trận Phân quyền (RBAC) — v3.0.0
 
 Tất cả lệnh Telegram và `CallbackQuery` đều thực thi **kiểm tra quyền server-side tại thời điểm chạy**. Menu và `/help` tự động lọc theo quyền, nhưng việc ẩn nút bấm không bao giờ thay thế kiểm tra authorization phía server.
 

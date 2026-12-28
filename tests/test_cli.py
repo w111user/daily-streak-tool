@@ -387,4 +387,4 @@ class CliTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             run_cli(["--version"], stdout=stdout, stderr=StringIO())
         self.assertEqual(cm.exception.code, 0)
-        self.assertIn("2.4.0rc1", stdout.getvalue())
+        self.assertIn("3.0.0", stdout.getvalue())

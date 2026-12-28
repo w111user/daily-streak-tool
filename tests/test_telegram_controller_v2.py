@@ -5013,7 +5013,7 @@ class TestRemediationF09BotLifecycleAndLockContentionCleanup(unittest.TestCase):
             for ro_handler, expected_snippet in (
                 (pilot.handle_status, "1/2"),
                 (pilot.handle_health, "PRODUCTION — READ-ONLY PILOT"),
-                (pilot.handle_version, "v2.4.0rc1"),
+                (pilot.handle_version, "v3.0.0"),
                 (pilot.handle_next, "Lịch gửi tự động kế tiếp"),
                 (pilot.handle_last, "*Thành công:* `1`"),
                 (pilot.handle_history, "Thành công: 1"),
