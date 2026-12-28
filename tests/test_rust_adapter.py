@@ -1052,3 +1052,201 @@ def test_notification_and_cli_distinguish_acknowledged_unconfirmed():
     assert "Success    : 1" in text
     assert "Unconfirmed: 2 (1 acknowledged)" in text
 
+
+# ---------------------------------------------------------------------------
+# Unified Rust engine binary resolution parity tests
+# ---------------------------------------------------------------------------
+
+def _make_executable(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _write_rust_test_config(tmp_path: Path, extra: dict | None = None) -> tuple[Path, dict]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    cookies_file = tmp_path / "cookies.json"
+    cookies_file.write_text(json.dumps([{"name": "sessionid", "value": "dummy"}]), encoding="utf-8")
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    cfg: dict = {
+        "engine": {"mode": "rust_wss"},
+        "schedule": {"time": "00:00", "timezone": "Asia/Ho_Chi_Minh", "run_on_start": False},
+        "cookie_file": str(cookies_file),
+        "data_dir": str(data_dir),
+        "recipients": [],
+        "videos": [],
+    }
+    if extra:
+        for k, v in extra.items():
+            if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                cfg[k].update(v)
+            else:
+                cfg[k] = v
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    return cfg_path, cfg
+
+
+def _get_doctor_rust_check(cfg_path: Path):
+    from daily_streak.doctor import collect_doctor_report
+
+    report, _ = collect_doctor_report(cfg_path, check_browser=False)
+    return next(c for c in report.checks if c.name == "rust_engine")
+
+
+def _get_health_rust_check(cfg: dict, cfg_path: Path):
+    from daily_streak.telegram.health import HealthChecker
+
+    class _DummySystemd:
+        async def get_timer_status(self):
+            return {"active": True, "enabled": True, "next_run": "2026-12-30 00:00:00"}
+
+        async def get_service_status(self):
+            return {"active": False, "enabled": False}
+
+    checker = HealthChecker(cfg, cfg_path, _DummySystemd())
+    rep = asyncio.run(checker.check())
+    return next(c for c in rep.components if c.name == "Rust Delivery Engine")
+
+
+def test_binary_resolution_default_config_parity(tmp_path, monkeypatch):
+    from daily_streak.doctor import CheckStatus
+    from daily_streak.rust_adapter import resolve_rust_engine_binary
+
+    monkeypatch.delenv("DAILY_STREAK_ENGINE_BIN", raising=False)
+    cfg_path, cfg = _write_rust_test_config(tmp_path)
+
+    res = resolve_rust_engine_binary(config=cfg, config_path=cfg_path)
+    adapter = RustTikTokAdapter(cfg, config_path=cfg_path)
+    doc = _get_doctor_rust_check(cfg_path)
+    health = _get_health_rust_check(cfg, cfg_path)
+
+    assert res.is_valid
+    assert not res.explicit
+    assert adapter.binary_path == res.path
+    assert doc.status is CheckStatus.PASS
+    assert str(res.path) in doc.message
+    assert health.status == "healthy"
+    assert str(res.path) in health.details
+
+
+def test_binary_resolution_explicit_canonical_and_alias_parity(tmp_path, monkeypatch):
+    from daily_streak.doctor import CheckStatus
+    from daily_streak.rust_adapter import resolve_rust_engine_binary
+
+    monkeypatch.delenv("DAILY_STREAK_ENGINE_BIN", raising=False)
+    bin_engine = _make_executable(tmp_path / "bins" / "engine-bin")
+    bin_rust = _make_executable(tmp_path / "bins" / "rust-alias-bin")
+
+    # 1. Canonical engine.binary_path
+    cfg_path, cfg = _write_rust_test_config(tmp_path / "c1", {"engine": {"binary_path": str(bin_engine)}})
+    assert resolve_rust_engine_binary(config=cfg, config_path=cfg_path).source == "config:engine.binary_path"
+    assert RustTikTokAdapter(cfg, config_path=cfg_path).binary_path == bin_engine.resolve()
+    doc = _get_doctor_rust_check(cfg_path)
+    health = _get_health_rust_check(cfg, cfg_path)
+    assert doc.status is CheckStatus.PASS and str(bin_engine.resolve()) in doc.message
+    assert health.status == "healthy" and str(bin_engine.resolve()) in health.details
+
+    # 2. Legacy alias rust.binary_path
+    cfg_path, cfg = _write_rust_test_config(tmp_path / "c2", {"rust": {"binary_path": str(bin_rust)}})
+    assert resolve_rust_engine_binary(config=cfg, config_path=cfg_path).source == "config:rust.binary_path"
+    assert RustTikTokAdapter(cfg, config_path=cfg_path).binary_path == bin_rust.resolve()
+    doc = _get_doctor_rust_check(cfg_path)
+    health = _get_health_rust_check(cfg, cfg_path)
+    assert doc.status is CheckStatus.PASS and str(bin_rust.resolve()) in doc.message
+    assert health.status == "healthy" and str(bin_rust.resolve()) in health.details
+
+    # 3. Canonical engine.binary_path beats legacy rust.binary_path
+    cfg_path, cfg = _write_rust_test_config(
+        tmp_path / "c3",
+        {"engine": {"binary_path": str(bin_engine)}, "rust": {"binary_path": str(bin_rust)}},
+    )
+    assert RustTikTokAdapter(cfg, config_path=cfg_path).binary_path == bin_engine.resolve()
+    assert str(bin_engine.resolve()) in _get_doctor_rust_check(cfg_path).message
+    assert str(bin_engine.resolve()) in _get_health_rust_check(cfg, cfg_path).details
+
+    # 4. Relative engine.binary_path resolves relative to config_path.parent
+    c4_dir = tmp_path / "c4"
+    rel_bin = _make_executable(c4_dir / "bin" / "daily-streak-engine")
+    cfg_path, cfg = _write_rust_test_config(c4_dir, {"engine": {"binary_path": "bin/daily-streak-engine"}})
+    assert RustTikTokAdapter(cfg, config_path=cfg_path).binary_path == rel_bin.resolve()
+    assert str(rel_bin.resolve()) in _get_doctor_rust_check(cfg_path).message
+    assert str(rel_bin.resolve()) in _get_health_rust_check(cfg, cfg_path).details
+
+
+def test_binary_resolution_env_override_parity(tmp_path, monkeypatch):
+    from daily_streak.doctor import CheckStatus
+    from daily_streak.rust_adapter import resolve_rust_engine_binary
+
+    bin_env = _make_executable(tmp_path / "env-engine")
+    bin_engine = _make_executable(tmp_path / "cfg-engine")
+    bin_rust = _make_executable(tmp_path / "cfg-rust")
+
+    monkeypatch.setenv("DAILY_STREAK_ENGINE_BIN", str(bin_env))
+    cfg_path, cfg = _write_rust_test_config(
+        tmp_path,
+        {"engine": {"binary_path": str(bin_engine)}, "rust": {"binary_path": str(bin_rust)}},
+    )
+
+    res = resolve_rust_engine_binary(config=cfg, config_path=cfg_path)
+    assert res.source == "env" and res.path == bin_env.resolve()
+    assert RustTikTokAdapter(cfg, config_path=cfg_path).binary_path == bin_env.resolve()
+    doc = _get_doctor_rust_check(cfg_path)
+    health = _get_health_rust_check(cfg, cfg_path)
+    assert doc.status is CheckStatus.PASS and str(bin_env.resolve()) in doc.message
+    assert health.status == "healthy" and str(bin_env.resolve()) in health.details
+
+
+def test_binary_resolution_missing_and_invalid_paths_fail_fast(tmp_path, monkeypatch):
+    from daily_streak.doctor import CheckStatus
+    from daily_streak.rust_adapter import resolve_rust_engine_binary
+
+    missing = tmp_path / "does-not-exist"
+    non_exec = tmp_path / "not-executable"
+    non_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    non_exec.chmod(0o644)
+    dir_path = tmp_path / "a-directory"
+    dir_path.mkdir()
+
+    # 1. Missing paths across engine.binary_path, rust.binary_path, DAILY_STREAK_ENGINE_BIN
+    for label, extra, env_val in (
+        ("engine_key", {"engine": {"binary_path": str(missing)}}, None),
+        ("rust_key", {"rust": {"binary_path": str(missing)}}, None),
+        ("env_var", {}, str(missing)),
+    ):
+        if env_val is not None:
+            monkeypatch.setenv("DAILY_STREAK_ENGINE_BIN", env_val)
+        else:
+            monkeypatch.delenv("DAILY_STREAK_ENGINE_BIN", raising=False)
+        cfg_path, cfg = _write_rust_test_config(tmp_path / f"miss_{label}", extra)
+        assert find_rust_engine_binary(config=cfg, config_path=cfg_path) is None
+        res = resolve_rust_engine_binary(config=cfg, config_path=cfg_path)
+        assert res.explicit and not res.exists and not res.is_valid
+        adapter = RustTikTokAdapter(cfg, config_path=cfg_path)
+        assert adapter.binary_path is None
+        with pytest.raises(FileNotFoundError):
+            adapter._get_engine_client()
+        assert _get_doctor_rust_check(cfg_path).status is CheckStatus.FAIL
+        assert _get_health_rust_check(cfg, cfg_path).status == "unhealthy"
+
+    # 2. Non-executable file fails fast with PermissionError (no silent fallback)
+    monkeypatch.delenv("DAILY_STREAK_ENGINE_BIN", raising=False)
+    cfg_path, cfg = _write_rust_test_config(tmp_path / "nonexec", {"engine": {"binary_path": str(non_exec)}})
+    assert find_rust_engine_binary(config=cfg, config_path=cfg_path) is None
+    adapter = RustTikTokAdapter(cfg, config_path=cfg_path)
+    with pytest.raises(PermissionError):
+        adapter._get_engine_client()
+    assert _get_doctor_rust_check(cfg_path).status is CheckStatus.FAIL
+    assert _get_health_rust_check(cfg, cfg_path).status == "unhealthy"
+
+    # 3. Directory path instead of file fails fast with FileNotFoundError
+    cfg_path, cfg = _write_rust_test_config(tmp_path / "dir", {"engine": {"binary_path": str(dir_path)}})
+    assert find_rust_engine_binary(config=cfg, config_path=cfg_path) is None
+    adapter = RustTikTokAdapter(cfg, config_path=cfg_path)
+    with pytest.raises(FileNotFoundError):
+        adapter._get_engine_client()
+    assert _get_doctor_rust_check(cfg_path).status is CheckStatus.FAIL
+    assert _get_health_rust_check(cfg, cfg_path).status == "unhealthy"
+

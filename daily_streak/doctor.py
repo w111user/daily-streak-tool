@@ -149,7 +149,7 @@ def collect_doctor_report(
 
     _add_cookie_check(report, config)
     _add_session_context_check(report, config, cli_override=cli_override)
-    _add_engine_checks(report, config, cli_override=cli_override)
+    _add_engine_checks(report, config, cli_override=cli_override, config_path=path)
 
     engine_mode = resolve_engine_mode(config, cli_override=cli_override)
     should_check_browser = (
@@ -166,6 +166,7 @@ def _add_engine_checks(
     report: DoctorReport,
     config: Mapping[str, Any],
     cli_override: str | None = None,
+    config_path: str | Path | None = None,
 ) -> None:
     try:
         from daily_streak.delivery_engine import resolve_engine
@@ -185,32 +186,32 @@ def _add_engine_checks(
     )
 
     if engine_mode == EngineMode.RUST_WSS.value or engine_mode == EngineMode.RUST_WSS:
-        from daily_streak.rust_adapter import find_rust_engine_binary
+        from daily_streak.rust_adapter import resolve_rust_engine_binary
 
-        custom_bin = (
-            config.get("rust", {}).get("binary_path")
-            if isinstance(config.get("rust"), Mapping)
-            else None
-        )
-        binary_path = find_rust_engine_binary(custom_bin)
-        if binary_path and binary_path.is_file():
-            if os.access(binary_path, os.X_OK):
-                report.add(
-                    "rust_engine",
-                    CheckStatus.PASS,
-                    f"Rust engine binary found and executable: {binary_path}",
-                )
-            else:
-                report.add(
-                    "rust_engine",
-                    CheckStatus.FAIL,
-                    f"Rust engine binary found but lacks execute permission: {binary_path}",
-                )
+        res = resolve_rust_engine_binary(config=config, config_path=config_path)
+        if res.is_valid:
+            report.add(
+                "rust_engine",
+                CheckStatus.PASS,
+                f"Rust engine binary found and executable ({res.source}): {res.path}",
+            )
+        elif res.exists and not res.executable:
+            report.add(
+                "rust_engine",
+                CheckStatus.FAIL,
+                res.error or f"Rust engine binary found but lacks execute permission: {res.path}",
+            )
+        elif res.explicit:
+            report.add(
+                "rust_engine",
+                CheckStatus.FAIL,
+                res.error or f"Configured Rust engine binary not found ({res.source}): {res.path}",
+            )
         else:
             report.add(
                 "rust_engine",
                 CheckStatus.WARN,
-                "Rust engine binary not found. Set DAILY_STREAK_ENGINE_BIN or place daily-streak-engine in staging/system path.",
+                "Rust engine binary not found. Set DAILY_STREAK_ENGINE_BIN, config engine.binary_path, or place daily-streak-engine in staging/system path.",
             )
         report.add(
             "browser_isolation",

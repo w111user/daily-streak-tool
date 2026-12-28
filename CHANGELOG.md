@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Đồng bộ tài liệu đi kèm:** Cập nhật `docs/INSTALLATION.md`, `docs/UPGRADE_AND_MIGRATION.md`, `docs/TELEGRAM_COMMANDS.md`, `docs/PERMISSION_MATRIX.md`, `docs/VIDEO_FAILOVER_AND_UNCONFIRMED_MANAGEMENT.md` và `rust-engine/README.md` khớp chính xác với mã nguồn hiện tại.
 
 ### Fixed
+- **Thống nhất phân giải đường dẫn Rust engine (`resolve_rust_engine_binary`):** Đồng bộ `rust_adapter.py`, `doctor.py`, `telegram/health.py` và `cli.py` theo thứ tự ưu tiên duy nhất (`DAILY_STREAK_ENGINE_BIN` > `engine.binary_path` > alias `rust.binary_path` > `<config_dir>` > auto-discovery) và báo lỗi ngay nếu đường dẫn tường minh không hợp lệ (không fallback âm thầm).
 - Đính chính thông tin trong `docs/INSTALLATION.md` (`Python >= 3.10`, `telegram.bot_token` đọc từ `config.json` thay vì biến môi trường, lưu ý POSIX `fcntl`), xóa mâu thuẫn mô tả bulk action trong `docs/VIDEO_FAILOVER_AND_UNCONFIRMED_MANAGEMENT.md`, và thay username mẫu trong `rust-engine/README.md` bằng dữ liệu giả lập an toàn (`example_tiktok_user`).
 
 ---

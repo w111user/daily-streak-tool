@@ -45,7 +45,7 @@ cd rust-engine
 cargo build --release --target aarch64-unknown-linux-gnu
 ```
 
-If `daily-streak-engine` is stored outside standard discovery paths, set `DAILY_STREAK_ENGINE_BIN=/path/to/daily-streak-engine` (or `engine.binary_path` in `config.json`).
+If `daily-streak-engine` is stored outside standard discovery paths, set `DAILY_STREAK_ENGINE_BIN=/path/to/daily-streak-engine` (highest precedence), `engine.binary_path` in `config.json` (canonical), or legacy alias `rust.binary_path`. Explicit invalid paths fail fast without silently falling back to another binary.
 
 ## 3. Create independent instance configuration
 

@@ -7,6 +7,7 @@ high-performance native Rust HTTP daemon (rust-engine).
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import logging
@@ -58,18 +59,149 @@ from daily_streak.video_health import (
 logger = logging.getLogger(__name__)
 
 
-def find_rust_engine_binary(custom_path: str | Path | None = None) -> Path | None:
-    """Locate the daily-streak-engine executable."""
-    if custom_path:
-        p = Path(custom_path)
-        if p.is_file() and os.access(p, os.X_OK):
-            return p.resolve()
+@dataclass(frozen=True, slots=True)
+class RustBinaryResolution:
+    """Deterministic outcome of resolving the daily-streak-engine binary."""
 
-    env_bin = os.environ.get("DAILY_STREAK_ENGINE_BIN")
-    if env_bin:
-        p = Path(env_bin)
-        if p.is_file() and os.access(p, os.X_OK):
-            return p.resolve()
+    path: Path | None
+    source: str  # 'arg', 'env', 'config:engine.binary_path', 'config:rust.binary_path', 'config_dir', 'discovery', 'none'
+    explicit: bool
+    exists: bool
+    executable: bool
+    error: str | None = None
+
+    @property
+    def is_valid(self) -> bool:
+        return bool(self.path and self.exists and self.executable)
+
+
+def _clean_path_value(value: Any) -> str | None:
+    if isinstance(value, Path):
+        text = str(value).strip()
+        return text or None
+    if isinstance(value, str):
+        text = value.strip()
+        return text or None
+    return None
+
+
+def extract_configured_rust_binary_path(
+    config: Mapping[str, Any] | None,
+) -> tuple[str | None, str | None]:
+    """Extract configured Rust binary path with canonical precedence.
+
+    1. Canonical: ``config["engine"]["binary_path"]``
+    2. Backward-compatible alias: ``config["rust"]["binary_path"]``
+    """
+    if not isinstance(config, Mapping):
+        return None, None
+
+    engine_cfg = config.get("engine")
+    if isinstance(engine_cfg, Mapping):
+        raw = _clean_path_value(engine_cfg.get("binary_path"))
+        if raw:
+            return raw, "config:engine.binary_path"
+
+    rust_cfg = config.get("rust")
+    if isinstance(rust_cfg, Mapping):
+        raw = _clean_path_value(rust_cfg.get("binary_path"))
+        if raw:
+            return raw, "config:rust.binary_path"
+
+    return None, None
+
+
+def _validate_explicit_binary(
+    raw: str,
+    source: str,
+    *,
+    config_path: str | Path | None = None,
+) -> RustBinaryResolution:
+    candidate = Path(raw).expanduser()
+    if (
+        not candidate.is_absolute()
+        and config_path is not None
+        and source.startswith("config:")
+    ):
+        candidate = Path(config_path).expanduser().resolve().parent / candidate
+
+    if not candidate.exists():
+        return RustBinaryResolution(
+            path=candidate,
+            source=source,
+            explicit=True,
+            exists=False,
+            executable=False,
+            error=f"Configured Rust engine binary not found ({source}): {candidate}",
+        )
+    if not candidate.is_file():
+        return RustBinaryResolution(
+            path=candidate,
+            source=source,
+            explicit=True,
+            exists=False,
+            executable=False,
+            error=f"Configured Rust engine binary is not a file ({source}): {candidate}",
+        )
+    if not os.access(candidate, os.X_OK):
+        return RustBinaryResolution(
+            path=candidate.resolve(),
+            source=source,
+            explicit=True,
+            exists=True,
+            executable=False,
+            error=f"Configured Rust engine binary is not executable ({source}): {candidate}",
+        )
+    return RustBinaryResolution(
+        path=candidate.resolve(),
+        source=source,
+        explicit=True,
+        exists=True,
+        executable=True,
+        error=None,
+    )
+
+
+def resolve_rust_engine_binary(
+    config: Mapping[str, Any] | None = None,
+    *,
+    custom_path: str | Path | None = None,
+    config_path: str | Path | None = None,
+) -> RustBinaryResolution:
+    """Resolve the daily-streak-engine executable with single-source-of-truth precedence.
+
+    Precedence:
+    1. Direct ``custom_path`` argument (explicit, fail-fast)
+    2. ``DAILY_STREAK_ENGINE_BIN`` environment variable (explicit, fail-fast)
+    3. ``config["engine"]["binary_path"]`` (canonical, explicit, fail-fast)
+    4. ``config["rust"]["binary_path"]`` (legacy alias, explicit, fail-fast)
+    5. Auto-discovery (config directory, staging, repo targets, user/system dirs, PATH)
+
+    Explicitly specified paths never silently fall back to another binary.
+    """
+    arg_val = _clean_path_value(custom_path)
+    if arg_val:
+        return _validate_explicit_binary(arg_val, "arg", config_path=config_path)
+
+    env_val = _clean_path_value(os.environ.get("DAILY_STREAK_ENGINE_BIN"))
+    if env_val:
+        return _validate_explicit_binary(env_val, "env", config_path=config_path)
+
+    cfg_val, cfg_source = extract_configured_rust_binary_path(config)
+    if cfg_val and cfg_source:
+        return _validate_explicit_binary(cfg_val, cfg_source, config_path=config_path)
+
+    if config_path is not None:
+        cfg_dir_candidate = Path(config_path).expanduser().resolve().parent / "daily-streak-engine"
+        if cfg_dir_candidate.is_file() and os.access(cfg_dir_candidate, os.X_OK):
+            return RustBinaryResolution(
+                path=cfg_dir_candidate.resolve(),
+                source="config_dir",
+                explicit=False,
+                exists=True,
+                executable=True,
+                error=None,
+            )
 
     base_dir = Path(__file__).resolve().parent.parent
     candidates = [
@@ -85,28 +217,82 @@ def find_rust_engine_binary(custom_path: str | Path | None = None) -> Path | Non
 
     for candidate in candidates:
         if candidate is not None and candidate.is_file() and os.access(candidate, os.X_OK):
-            return candidate.resolve()
+            return RustBinaryResolution(
+                path=candidate.resolve(),
+                source="discovery",
+                explicit=False,
+                exists=True,
+                executable=True,
+                error=None,
+            )
 
     which_path = shutil.which("daily-streak-engine")
     if which_path:
-        return Path(which_path).resolve()
+        return RustBinaryResolution(
+            path=Path(which_path).resolve(),
+            source="discovery",
+            explicit=False,
+            exists=True,
+            executable=True,
+            error=None,
+        )
 
-    return None
+    return RustBinaryResolution(
+        path=None,
+        source="none",
+        explicit=False,
+        exists=False,
+        executable=False,
+        error=(
+            "Could not find 'daily-streak-engine' executable. "
+            "Please run 'cargo build --release' inside rust-engine/ or set DAILY_STREAK_ENGINE_BIN."
+        ),
+    )
+
+
+def find_rust_engine_binary(
+    custom_path: str | Path | None = None,
+    *,
+    config: Mapping[str, Any] | None = None,
+    config_path: str | Path | None = None,
+) -> Path | None:
+    """Locate a valid, executable daily-streak-engine binary."""
+    res = resolve_rust_engine_binary(
+        config=config,
+        custom_path=custom_path,
+        config_path=config_path,
+    )
+    return res.path if res.is_valid else None
 
 
 class RustEngineClient:
     """Manages an active IPC session with the Rust daily-streak-engine process."""
 
-    def __init__(self, binary_path: str | Path | None = None) -> None:
-        if binary_path is not None:
-            self.binary_path = Path(binary_path)
-        else:
-            self.binary_path = find_rust_engine_binary()
-        if self.binary_path is None or not self.binary_path.exists():
+    def __init__(
+        self,
+        binary_path: str | Path | None = None,
+        *,
+        config: Mapping[str, Any] | None = None,
+        config_path: str | Path | None = None,
+    ) -> None:
+        res = resolve_rust_engine_binary(
+            config=config,
+            custom_path=binary_path,
+            config_path=config_path,
+        )
+        if not res.exists:
             raise FileNotFoundError(
-                "Could not find 'daily-streak-engine' executable. "
-                "Please run 'cargo build --release' inside rust-engine/ or set DAILY_STREAK_ENGINE_BIN."
+                res.error
+                or (
+                    "Could not find 'daily-streak-engine' executable. "
+                    "Please run 'cargo build --release' inside rust-engine/ or set DAILY_STREAK_ENGINE_BIN."
+                )
             )
+        if not res.executable:
+            raise PermissionError(
+                res.error or f"Rust daily-streak-engine binary is not executable: {res.path}"
+            )
+        self.binary_path = res.path
         self._process: subprocess.Popen[str] | None = None
         self._req_id = 0
         self._stderr_lines: list[str] = []
@@ -369,9 +555,11 @@ class RustTikTokAdapter:
         self.engine_id = EngineMode.RUST_WSS.value
         self.capabilities = ENGINE_CAPABILITIES[EngineMode.RUST_WSS.value]
 
-        engine_cfg = config.get("engine", {})
-        custom_bin = engine_cfg.get("binary_path") if isinstance(engine_cfg, Mapping) else None
-        self.binary_path = find_rust_engine_binary(custom_bin)
+        self.binary_resolution = resolve_rust_engine_binary(
+            config=self.config,
+            config_path=self.config_path,
+        )
+        self.binary_path = self.binary_resolution.path if self.binary_resolution.is_valid else None
 
         from daily_streak.live_observer import AttemptStore
         self.attempt_store = AttemptStore(self.data_dir)
@@ -572,6 +760,19 @@ class RustTikTokAdapter:
 
     def _get_engine_client(self) -> RustEngineClient:
         if self.engine_client is None:
+            if not self.binary_resolution.is_valid:
+                if self.binary_resolution.exists:
+                    raise PermissionError(
+                        self.binary_resolution.error
+                        or f"Rust daily-streak-engine binary is not executable: {self.binary_resolution.path}"
+                    )
+                raise FileNotFoundError(
+                    self.binary_resolution.error
+                    or (
+                        "Could not find 'daily-streak-engine' executable. "
+                        "Please run 'cargo build --release' inside rust-engine/ or set DAILY_STREAK_ENGINE_BIN."
+                    )
+                )
             self.engine_client = RustEngineClient(self.binary_path)
             self.engine_client.start()
         return self.engine_client

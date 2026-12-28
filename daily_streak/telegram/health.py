@@ -405,22 +405,24 @@ class HealthChecker:
             ))
 
         # 4. Rust Engine Binary
-        engine_bin = os.environ.get("DAILY_STREAK_ENGINE_BIN")
-        if not engine_bin and isinstance(self.config.get("rust"), Mapping):
-            raw_bin = self.config["rust"].get("binary_path")
-            if raw_bin:
-                engine_bin = str(raw_bin)
-        if not engine_bin:
-            candidate_bin = self.config_path.parent / "daily-streak-engine"
-            if candidate_bin.is_file():
-                engine_bin = str(candidate_bin)
+        from daily_streak.rust_adapter import resolve_rust_engine_binary
 
-        if engine_bin and Path(engine_bin).is_file():
-            is_exec = os.access(engine_bin, os.X_OK)
+        engine_res = resolve_rust_engine_binary(
+            config=self.config,
+            config_path=self.config_path,
+        )
+        if engine_res.is_valid:
             components.append(ComponentHealth(
                 name="Rust Delivery Engine",
-                status="healthy" if is_exec else "unhealthy",
-                details=f"Path: {engine_bin} (executable: {is_exec})",
+                status="healthy",
+                details=f"Path: {engine_res.path} (source: {engine_res.source}, executable: True)",
+                is_local=True,
+            ))
+        elif engine_res.explicit:
+            components.append(ComponentHealth(
+                name="Rust Delivery Engine",
+                status="unhealthy",
+                details=engine_res.error or f"Invalid configured binary: {engine_res.path}",
                 is_local=True,
             ))
         else:
@@ -435,7 +437,7 @@ class HealthChecker:
             components.append(ComponentHealth(
                 name="Rust Delivery Engine",
                 status=missing_engine_status,
-                details="Native binary not found; falling back to python/playwright if configured",
+                details="Native binary not found (no automatic fallback to Playwright)",
                 is_local=True,
             ))
 

@@ -189,7 +189,6 @@ Giao tiếp với Python qua **JSON-Lines IPC** trên `stdin`/`stdout` (toàn b�
 3. Các endpoint TikTok Web IM đang cố định vùng SG (`im-ws-sg.tiktok.com` / `im-api-sg.tiktok.com`).
 4. Không có trình giải CAPTCHA hay quan sát DOM.
 5. `VideoHealthManager` hiện chỉ gắn trong `RustTikTokAdapter` (chưa gắn vào `TikTokSender` của Playwright).
-6. Ghi chú nhất quán cấu hình: `RustTikTokAdapter` đọc `config.engine.binary_path`, trong khi `doctor.py` đọc `config.rust.binary_path`; biến môi trường `DAILY_STREAK_ENGINE_BIN` hoạt động ở cả hai nơi.
 
 ---
 
@@ -288,15 +287,14 @@ cd rust-engine
 cargo build --release --target aarch64-unknown-linux-gnu
 ```
 
-**Thứ tự tìm binary `daily-streak-engine` (`daily_streak/rust_adapter.py`):**
-1. `config.engine.binary_path` (tham số tường minh)
+**Thứ tự tìm binary `daily-streak-engine` (`daily_streak/rust_adapter.py:resolve_rust_engine_binary`):**
+1. Tham số tường minh (`custom_path`)
 2. Biến môi trường `DAILY_STREAK_ENGINE_BIN`
-3. `~/staging/daily-streak-engine`
-4. `<repo>/rust-engine/target/release/daily-streak-engine`
-5. `<repo>/rust-engine/target/aarch64-unknown-linux-gnu/release/daily-streak-engine`
-6. `<repo>/rust-engine/target/debug/daily-streak-engine`
-7. `~/.local/bin/daily-streak-engine`, `~/bin/daily-streak-engine`, `<sys.prefix>/bin/daily-streak-engine`
-8. `PATH` (`shutil.which("daily-streak-engine")`)
+3. `config.engine.binary_path` *(khóa chuẩn)*
+4. `config.rust.binary_path` *(alias tương thích ngược)*
+5. `<config_dir>/daily-streak-engine` → `~/staging/daily-streak-engine` → `<repo>/rust-engine/target/release/daily-streak-engine` → `<repo>/rust-engine/target/aarch64-unknown-linux-gnu/release/daily-streak-engine` → `<repo>/rust-engine/target/debug/daily-streak-engine` → `~/.local/bin`, `~/bin`, `<sys.prefix>/bin` → `PATH`
+
+*(Nếu đường dẫn ở bước 1–4 được khai báo tường minh nhưng không tồn tại hoặc không có quyền thực thi, hệ thống sẽ báo lỗi ngay lập tức — không âm thầm fallback sang binary khác.)*
 
 ### 6.3. Khởi tạo cấu hình, session & kiểm tra sẵn sàng
 
@@ -591,7 +589,6 @@ Chi tiết rollback và các tình huống migration xem tại [docs/UPGRADE_AND
 ### Lộ trình tiếp theo (Roadmap)
 
 - Đưa `VideoHealthManager` vào `TikTokSender` (`playwright`) để đồng bộ đầy đủ với `rust_wss`.
-- Thống nhất khóa đường dẫn binary (`engine.binary_path` so với `rust.binary_path` trong `doctor.py`).
 - Mở rộng đầy đủ giao diện đa tài khoản cho Textual TUI và Telegram Controller.
 - Chuẩn hóa và theo dõi (track) template generic `systemd/daily-streak.service` và `systemd/daily-streak.timer` dùng `%h/...`.
 

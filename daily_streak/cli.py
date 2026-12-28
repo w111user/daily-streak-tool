@@ -1402,7 +1402,7 @@ def _run_session(
         )
 
         from daily_streak.rust_adapter import find_rust_engine_binary
-        binary_path = find_rust_engine_binary()
+        binary_path = find_rust_engine_binary(config=config, config_path=config_path)
         ipc_capable = bool(res.is_valid and binary_path and binary_path.is_file())
 
         payload = {
@@ -1551,7 +1551,7 @@ def _run_session(
             step4_msg = f"RustWssSender initialization failed: {exc}"
 
         # Step 5: Rust-side device ID resolution
-        binary_path = find_rust_engine_binary()
+        binary_path = find_rust_engine_binary(config=config, config_path=config_path)
         step5_ok = False
         step5_msg = ""
         if not binary_path or not binary_path.is_file():
