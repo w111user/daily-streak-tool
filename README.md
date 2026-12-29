@@ -5,7 +5,7 @@
 ![Rust](https://img.shields.io/badge/rust-2021-orange)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 [![XERJ Corpus Hub contributor](https://hub.xerj.org/contributors/w111user/badge.svg)](https://hub.xerj.org/contributors/w111user)
-> **Trạng thái nhánh `release/v3.0.0`:** Bản phát hành **v3.0.0** đang được chuẩn bị và kiểm chứng trên nhánh `release/v3.0.0` (chưa tạo Git tag `v3.0.0` và chưa xuất bản GitHub Release). Toàn bộ package metadata Python (`pyproject.toml`, `daily_streak.__version__`), Rust (`rust-engine/Cargo.toml`, `Cargo.lock`) và Telegram `/version` đã được đồng bộ thống nhất về **`3.0.0`**.
+
 
 **Daily Streak Tool v3.0.0** là hệ thống tự động gửi **Native Video Card** qua TikTok Direct Message để duy trì chuỗi daily streak hàng ngày, được thiết kế theo nguyên tắc **fail-closed**, **chống gửi trùng (duplicate prevention)** và **quan sát trung thực (honest observability)**. Phiên bản v3.0.0 hợp nhất kiến trúc **Đa Engine (`rust_wss` Native WebSocket + `playwright` Chromium)**, **Telegram Controller V2** với phân quyền **RBAC**, xác thực **Dynamic Operator (Argon2id)**, quản lý **Multi-Owner** tự phục vụ, **`VideoHealthManager`**, quản lý **`UNCONFIRMED`** theo 3 cấp độ (Individual / Group by Video / ALL), và vận hành sản xuất ổn định bằng **systemd user timer** trên cả máy chủ `x86_64` lẫn thiết bị tài nguyên thấp `ARM64` (như SmartBox 2).
 
