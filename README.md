@@ -1,696 +1,614 @@
-# Daily Streak Tool v2
+# Daily Streak Tool v3.0.0
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![Playwright](https://img.shields.io/badge/playwright-chromium-green.svg)](https://playwright.dev/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-purple.svg)](LICENSE)
-[![Tests: 293 Passed](https://img.shields.io/badge/tests-293%20passed-brightgreen.svg)](tests/)
+![Version](https://img.shields.io/badge/version-3.0.0-blue)
+![Python](https://img.shields.io/badge/python-%3E%3D3.10-brightgreen)
+![Rust](https://img.shields.io/badge/rust-2021-orange)
+![License](https://img.shields.io/badge/license-MIT-lightgrey)
 [![XERJ Corpus Hub contributor](https://hub.xerj.org/contributors/w111user/badge.svg)](https://hub.xerj.org/contributors/w111user)
+> **Trạng thái nhánh `release/v3.0.0`:** Bản phát hành **v3.0.0** đang được chuẩn bị và kiểm chứng trên nhánh `release/v3.0.0` (chưa tạo Git tag `v3.0.0` và chưa xuất bản GitHub Release). Toàn bộ package metadata Python (`pyproject.toml`, `daily_streak.__version__`), Rust (`rust-engine/Cargo.toml`, `Cargo.lock`) và Telegram `/version` đã được đồng bộ thống nhất về **`3.0.0`**.
 
-**Daily Streak Tool v2** là công cụ tự động hóa gửi video TikTok trực tiếp qua Direct Message (DM) theo lịch trình để duy trì chuỗi tương tác (streaks) với bạn bè.
-
-Phiên bản 2 (v2) được tái cấu trúc toàn diện thành kiến trúc module dùng chung (shared core), hỗ trợ:
-- **CLI (`streak`)**: Kiểm tra hệ thống, quét DM, resolve username, và gửi batch tin cậy trên môi trường server.
-- **Textual TUI (`streak tui`)**: Giao diện terminal trực quan qua SSH, tích hợp điều khiển daemon, quản lý danh sách người nhận và live logs.
-- **Foreground & Detached Daemon**: Chạy lịch trình tự động với cross-process lock an toàn, tự động nạp cấu hình mới.
-- **Telegram Remote Controller (`streak telegram-controller`)**: Tiến trình điều khiển từ xa độc lập qua Telegram Bot, hỗ trợ tra cứu trạng thái, tạm dừng/tiếp tục lịch gửi, và kích hoạt gửi thủ công kèm bàn phím xác nhận an toàn.
-- **Xác thực gửi thực tế (Delivery Verification)**: Kiểm tra tin nhắn chiều đi (outgoing bubble) thực sự xuất hiện trong DOM trò chuyện thay vì suy đoán từ phím Enter.
-- **Telegram Notifications**: Thông báo trạng thái đăng nhập, cảnh báo CAPTCHA, và tổng kết kết quả batch tự động.
-- **Giao diện Desktop cũ (`ui.py`)**: Giữ nguyên khả năng tương thích với desktop Tkinter.
+**Daily Streak Tool v3.0.0** là hệ thống tự động gửi **Native Video Card** qua TikTok Direct Message để duy trì chuỗi daily streak hàng ngày, được thiết kế theo nguyên tắc **fail-closed**, **chống gửi trùng (duplicate prevention)** và **quan sát trung thực (honest observability)**. Phiên bản v3.0.0 hợp nhất kiến trúc **Đa Engine (`rust_wss` Native WebSocket + `playwright` Chromium)**, **Telegram Controller V2** với phân quyền **RBAC**, xác thực **Dynamic Operator (Argon2id)**, quản lý **Multi-Owner** tự phục vụ, **`VideoHealthManager`**, quản lý **`UNCONFIRMED`** theo 3 cấp độ (Individual / Group by Video / ALL), và vận hành sản xuất ổn định bằng **systemd user timer** trên cả máy chủ `x86_64` lẫn thiết bị tài nguyên thấp `ARM64` (như SmartBox 2).
 
 ---
 
-## Mục lục / Table of Contents
+## Mục lục
 
-1. [Tính năng nổi bật / Key Features](#1-tính-năng-nổi-bật--key-features)
-2. [Kiến trúc hệ thống / Architecture Overview](#2-kiến-trúc-hệ-thống--architecture-overview)
-3. [Yêu cầu hệ thống / Requirements & Environments](#3-yêu-cầu-hệ-thống--requirements--environments)
-4. [Cài đặt / Installation](#4-cài-đặt--installation)
-5. [Cấu hình trình duyệt / Browser Setup](#5-cấu-hình-trình-duyệt--browser-setup)
-6. [Export Cookie TikTok an toàn / Secure Cookie Export](#6-export-cookie-tiktok-an-toàn--secure-cookie-export)
-7. [Bảng tham số cấu hình / Configuration Reference](#7-bảng-tham-số-cấu-hình--configuration-reference)
-8. [Hướng dẫn bắt đầu nhanh / Quick Start](#8-hướng-dẫn-bắt-đầu-nhanh--quick-start)
-9. [Tra cứu lệnh CLI / CLI Command Reference](#9-tra-cứu-lệnh-cli--cli-command-reference)
-10. [Giao diện dòng lệnh TUI / Textual TUI Reference](#10-giao-diện-dòng-lệnh-tui--textual-tui-reference)
-11. [Vận hành Daemon / Daemon Lifecycle & Supervision](#11-vận-hành-daemon--daemon-lifecycle--supervision)
-12. [Cơ chế xác thực gửi tin / Delivery Verification](#12-cơ-chế-xác-thực-gửi-tin--delivery-verification)
-13. [Thông báo Telegram & Desktop / Notifications](#13-thông-báo-telegram--desktop--notifications)
-14. [Điều khiển từ xa qua Telegram / Telegram Remote Controller](#14-điều-khiển-từ-xa-qua-telegram--telegram-remote-controller)
-15. [Quản lý trạng thái & Lịch sử / State & History](#15-quản-lý-trạng-thái--lịch-sử--state--history)
-16. [Phát triển & Kiểm thử / Development & Testing](#16-phát-triển--kiểm-thử--development--testing)
-17. [Xử lý sự cố & Bảo mật / Troubleshooting & Security](#17-xử-lý-sự-cố--bảo-mật--troubleshooting--security)
-18. [Điều khoản sử dụng / Disclaimer](#18-điều-khoản-sử-dụng--disclaimer)
+1. [Tính năng chính](#1-tính-năng-chính)
+2. [Tổng quan Kiến trúc](#2-tổng-quan-kiến-trúc)
+3. [Kiến trúc Đa Engine: Rust vs Playwright](#3-kiến-trúc-đa-engine-rust-vs-playwright)
+4. [Telegram Controller V2](#4-telegram-controller-v2)
+5. [Yêu cầu Hệ thống & Tương thích](#5-yêu-cầu-hệ-thống--tương-thích)
+6. [Cài đặt](#6-cài-đặt)
+7. [Cấu hình](#7-cấu-hình)
+8. [Hướng dẫn Sử dụng](#8-hướng-dẫn-sử-dụng)
+9. [Triển khai Production với systemd & SmartBox](#9-triển-khai-production-với-systemd--smartbox)
+10. [Quản lý Trạng thái & Độ tin cậy](#10-quản-lý-trạng-thái--độ-tin-cậy)
+11. [Kiểm thử & Phát triển](#11-kiểm-thử--phát-triển)
+12. [Bảo mật & An toàn Vận hành](#12-bảo-mật--an-toàn-vận-hành)
+13. [Hướng dẫn Nâng cấp: v2.6.2 → v3.0.0](#13-hướng-dẫn-nâng-cấp-v262--v300)
+14. [Trạng thái Dự án & Lộ trình](#14-trạng-thái-dự-án--lộ-trình)
+15. [Tài liệu & Tài nguyên](#15-tài-liệu--tài-nguyên)
 
 ---
 
-## 1. Tính năng nổi bật / Key Features
+## 1. Tính năng chính
 
-- **Xác thực gửi tin nhắn chiều đi (Bounded Outgoing Verification)**: Chỉ ghi nhận thành công khi quan sát thấy video ID hoặc link gửi đi xuất hiện trong bong bóng chat của người gửi.
-- **Tiếp tục gửi an toàn sau sự cố (Interruption-Safe Daily Resume)**: Tự động lưu tiến độ sau mỗi người nhận; nếu tiến trình bị dừng giữa chừng, lần chạy tiếp theo trong cùng ngày sẽ bỏ qua những người đã nhận thành công.
-- **Phân tách lỗi độc lập (Per-Recipient Isolation & Retries)**: Một người nhận bị lỗi không làm dừng cả batch; hỗ trợ cấu hình số lần retry trước khi đánh dấu thất bại.
-- **Quản lý khóa đa tiến trình (Cross-Process Run Lock)**: Tránh xung đột gửi trùng lặp giữa CLI, TUI, Telegram Controller và Daemon bằng khóa độc quyền trong thư mục dữ liệu người dùng.
-- **Telegram Remote Controller độc lập**: Nhận lệnh điều khiển từ xa an toàn (`/status`, `/start`, `/stop`, `/pause`, `/resume`, `/run` với inline keyboard confirmation 60s, `/last`, `/next`) chạy như một service độc lập trên Linux server.
-- **Tùy chọn hiển thị đa dạng**: Headed (mở cửa sổ trực quan), Headless (chạy ngầm không giao diện), và hỗ trợ Xvfb trên Linux server.
-- **Tiết kiệm tài nguyên (Low-Memory Mode & Ephemeral Context)**: Tùy chọn chặn tải ảnh/video/font và dọn dẹp browser context ngay sau khi hoàn thành thao tác.
-- **Thông báo tổng kết Telegram tự động**: Gửi báo cáo kết quả chi tiết (Success / Failed / Unconfirmed / Skipped) ngay sau khi batch Daemon hoặc manual TUI Send/Force Send hoàn thành.
-
+- **Kiến trúc Đa Engine (`rust_wss` & `playwright`):** Chọn engine tường minh theo từng lệnh hoặc cấu hình. Engine **`rust_wss`** (`daily-streak-engine`) giao tiếp trực tiếp qua TikTok Frontier WebSocket / Protobuf không cần trình duyệt Chromium (`~3.1–3.5 MB` binary stripped, `< 25 MiB` peak RSS theo `rust-engine/README.md`). Engine **`playwright`** giữ vai trò tự động hóa trình duyệt cho desktop/laptop, CAPTCHA và kiểm thử DOM observer.
+- **Xác minh gửi Fail-Closed:** Phân loại rõ `VERIFIED`, `ACKNOWLEDGED_UNCONFIRMED`, `UNCONFIRMED`, `CONFIRMED_NOT_SENT`, và `SKIPPED`. Không bao giờ coi HTTP 200 là đã gửi thành công; mọi lượt `UNCONFIRMED` đều bị giữ hold và **không bao giờ tự động retry**.
+- **Bảo vệ Dry-Run & Chặn Photo Mode (`/photo/`):**
+  - Chế độ `--dry-run` chạy kiểm tra thực tế ở chế độ chỉ đọc (session, recipient, streak, `device_id`) nhưng chặn hoàn toàn frame WebSocket/POST mutation (`server_message_id = None`, `send_action_reached = False`).
+  - Lớp bảo vệ kép Python + Rust phát hiện và từ chối bài viết Photo Mode / carousel (`/photo/<id>`) trước khi gửi Video Card (`message_type = 8`).
+- **Telegram Controller V2 (Hybrid Command + Inline UI):**
+  - Phân quyền **RBAC 4 cấp** server-side (`UNAUTHORIZED`, `VIEWER`, `OPERATOR`, `OWNER`), fail-closed khi cấu hình lỗi.
+  - **Dynamic Operator Auth:** Đăng nhập tạm thời bằng mật khẩu băm **Argon2id** qua `/login` **chỉ trong chat riêng (private DM)**, timeout idle (`60m`) và tuyệt đối (`12h`), chống brute-force lockout (`5` lần sai / `15m`).
+  - **Self-Service Multi-Owner Management:** Khởi tạo Owner đầu tiên bắt buộc qua CLI nội bộ (`streak auth init-owner`); quản lý thêm/gỡ Owner từ Telegram (`/owners`, `/add-owner`, `/remove-owner`) với xác nhận 2 bước và bảo vệ Owner cuối cùng.
+  - **`/help` tập trung theo quyền hạn:** Xây dựng từ `command_registry.py`, lọc tự động theo `Role`, tự động chia trang dưới giới hạn Telegram.
+- **`VideoHealthManager` (tích hợp trong `rust_wss` và Telegram):** Theo dõi video theo **canonical TikTok video ID** với 4 trạng thái (`HEALTHY`, `SUSPECT`, `QUARANTINED`, `RECOVERING`), nhận diện riêng lỗi `SERVICE_609_ACK_STATUS_3`, tự động cách ly video lỗi lặp lại và dừng an toàn khi không còn video khỏe mạnh.
+- **Quản lý `UNCONFIRMED` 3 cấp độ:** Bảo toàn vĩnh viễn lịch sử gốc trong `AttemptStore` và lưu quyết định xử lý tại sidecar `UnconfirmedResolutionStore`. Hỗ trợ: cá nhân (`/unconfirmed resolve`), gom theo video (`/unconfirmed groups`), và toàn bộ (`/unconfirmed all` với xác nhận 2 bước + `ForceReply` `CLOSE ALL <N>`). **Không hỗ trợ bulk retry.**
+- **Đồng bộ Chu kỳ Ngày & Chống gửi trùng:** Đối chiếu `DailyStateStore`, `RunHistoryStore`, `AttemptStore`, và `UnconfirmedResolutionStore` (cô lập theo UID, ngăn lỗi rollover deadlock sau `MANUALLY_CLOSED_UNKNOWN` đồng thời chặn gửi trùng trong ngày `closed_for_date`).
+- **Nhận diện Người nhận Neo theo UID & Tự sửa Username:** Sử dụng TikTok UID bất biến (`0:1:<min_uid>:<max_uid>`) và tự động cập nhật username đã đổi kèm sao lưu cấu hình atomic.
+- **Khám phá & Lưu trữ `device_id` An toàn:** Hệ thống 5 tầng ưu tiên trong `session_context.py`, lưu `device_context.json` (`0600`) gắn với SHA-256 fingerprint của tài khoản đang đăng nhập.
+- **Báo cáo Trung thực & Quan sát:** Gắn `operation_id`, `RunOutcome`, và `SkipReason` cho mỗi lượt chạy; lệnh `/run-details [operation_id]` hiển thị rõ từng người nhận; thông báo phân biệt rõ `0` gửi thành công (`ALL_SKIPPED_NO_DELIVERY`) với hoàn tất gửi thật.
+- **Chẩn đoán, Sao lưu & Vận hành 24/7:** `streak doctor --json`, `HealthChecker` (10 thành phần), `LogReader` tự động che bí mật, `BackupManager` tạo bản `.tar.gz` atomic kèm SHA-256, khóa đơn tiến trình `ControllerLock` (`fcntl.flock`) và `RunLock` (`send.lock`).
 
 ---
 
-## 2. Kiến trúc hệ thống / Architecture Overview
+## 2. Tổng quan Kiến trúc
 
-```text
-┌────────────────────────────────────────────────────────────────────────┐
-│                       Entry Points & Interfaces                        │
-├─────────────────┬──────────────────┬─────────────────┬─────────────────┤
-│   CLI: streak   │ TUI: streak tui  │ Daemon: daemon  │ Desktop: ui.py  │
-└────────┬────────┴────────┬─────────┴────────┬────────┴────────┬────────┘
-         │                 │                  │                 │
-         └─────────────────┼──────────────────┼─────────────────┘
-                           ▼                  ▼
-┌────────────────────────────────────────────────────────────────────────┐
-│                        daily_streak Shared Core                        │
-├──────────────────────────┬─────────────────────────┬───────────────────┤
-│ Config: daily_streak.config │ Models: daily_streak.models │ Lock: run / daemon│
-├──────────────────────────┼─────────────────────────┼───────────────────┤
-│ Browser: launch & cookies│ State: DailyStateStore  │ History: RunHistory│
-├──────────────────────────┼─────────────────────────┼───────────────────┤
-│ Recipients: scan/resolve │ Sender: TikTokSender    │ Notifier: Telegram│
-└──────────────────────────┴─────────────────────────┴───────────────────┘
+Hệ thống tách biệt rõ **control plane** (luôn chạy, nhận lệnh từ Telegram/CLI/TUI), **scheduler** (`daily-streak.timer` trên Linux production hoặc `streak daemon` legacy), **core state/safety layer** (khóa, pause, state, history, video health, unconfirmed holds) và **dual execution engines** (`rust_wss` hoặc `playwright`).
+
+```mermaid
+flowchart TB
+    subgraph Control["Control Planes"]
+        CLI["streak CLI"]
+        TUI["Textual TUI"]
+        TG["Telegram Controller V2<br/>(ControllerLock · AuthManager · HealthChecker)"]
+    end
+
+    subgraph Sched["Scheduling"]
+        TIMER["systemd daily-streak.timer<br/>(Production Primary)"]
+        SVC["daily-streak.service<br/>(Type=oneshot)"]
+        DAEMON["streak daemon<br/>(Legacy Internal Scheduler)"]
+    end
+
+    subgraph Core["Shared Core & Safety Layer"]
+        FACTORY["DaemonRunner / create_sender()"]
+        LOCKS["RunLock (send.lock) · PauseStore"]
+        STORES["DailyStateStore · RunHistoryStore · AttemptStore<br/>UnconfirmedResolutionStore · VideoHealthManager"]
+        NOTIFY["Notifier · LogReader · BackupManager"]
+    end
+
+    subgraph Engines["Dual Delivery Engines (Explicit Selection Only)"]
+        RUST_ADAPT["RustTikTokAdapter<br/>(rust_wss)"]
+        RUST_BIN["daily-streak-engine<br/>(JSON-Lines IPC over stdin/stdout)"]
+        PW["TikTokSender<br/>(playwright Chromium)"]
+    end
+
+    subgraph External["External Services"]
+        TT_WS["TikTok Frontier WSS<br/>im-ws-sg.tiktok.com/ws/v2"]
+        TT_API["TikTok IM / Passport HTTP API"]
+        TG_API["Telegram Bot API"]
+    end
+
+    CLI --> FACTORY
+    TUI --> FACTORY
+    TG <--> TG_API
+    TG --> FACTORY
+    TG --> STORES
+    TG --> NOTIFY
+    TIMER --> SVC --> FACTORY
+    DAEMON --> FACTORY
+
+    FACTORY --> LOCKS
+    FACTORY --> STORES
+    FACTORY --> RUST_ADAPT
+    FACTORY --> PW
+
+    RUST_ADAPT <--> RUST_BIN
+    RUST_BIN --> TT_WS
+    RUST_BIN --> TT_API
+    PW --> TT_API
+    PW --> TT_WS
 ```
 
-- **Core Module (`daily_streak/`)**: Chứa toàn bộ logic đọc/ghi cấu hình, quản lý Chromium, navigation, DOM selectors, retry, xác thực tin nhắn, lưu trữ lịch sử và gửi thông báo.
-- **Adapters**:
-  - `daily_streak.cli`: Cung cấp lệnh `streak`. Các lệnh tra cứu (`status`, `doctor`, `history`, `videos list`) hoạt động offline và không bao giờ khởi động browser.
-  - `daily_streak.tui`: Adapter Textual chạy trên terminal, không phụ thuộc Playwright/Tkinter khi khởi động, chỉ mở browser tạm thời khi bấm Send/Scan/Resolve.
-  - `daily_streak.daemon`: Bộ lập lịch tự động dựa trên APScheduler, tự nạp lại cấu hình trước mỗi batch.
-  - `ui.py` & `main.py`: Các file tương thích giữ nguyên để người dùng cũ tiếp tục chạy lệnh trực tiếp.
+### Tách biệt giữa Scheduled Sender và Telegram Controller
+
+- **`daily-streak.service` (`Type=oneshot`):** Do `daily-streak.timer` kích hoạt theo lịch (mặc định `00:00:00`). Tiến trình chạy một lượt gửi, cập nhật trạng thái/lịch sử, rồi kết thúc sạch sẽ.
+- **`daily-streak-telegram-controller.service` (`Type=simple`):** Tiến trình nền luôn hoạt động để lắng nghe Telegram long-polling, kiểm tra sức khỏe (`telegram-heartbeat.json` mỗi 30 giây), quản lý phiên Operator, xử lý hold `UNCONFIRMED`, bật/tắt `daily-streak.timer` qua allowlist (`ALLOWED_SYSTEMD_UNITS`), và kích hoạt lượt gửi thủ công qua `RunLock`.
 
 ---
 
-## 3. Yêu cầu hệ thống / Requirements & Environments
+## 3. Kiến trúc Đa Engine: Rust vs Playwright
 
-| Môi trường / Environment | Trạng thái / Support Status | Ghi chú / Notes |
-| :--- | :--- | :--- |
-| **Debian / Ubuntu / Kali Linux** | **Chính thức & Đã kiểm thử thực tế (Primary & Production-tested)** | Nền tảng phát triển và triển khai chính; kiểm thử với 158 automated tests và live message delivery. |
-| **Arch Linux / Fedora / RHEL** | Tương thích (Compatible) | Chạy tốt với Python 3.10+ và Google Chrome / Chromium. |
-| **macOS** | Tương thích kế thừa (Compatibility) | Hỗ trợ desktop notifications qua AppleScript và profile Chrome macOS. |
-| **Windows 10 / 11** | Tương thích kế thừa (Compatibility) | Hỗ trợ đường dẫn Chrome Windows và pywin32 (`[windows]` extra). |
+### Luồng chọn Engine & Gửi tin Fail-Closed (Rust WSS)
 
-**Yêu cầu phần mềm:**
-- Python `>= 3.10`
-- Trình duyệt **Google Chrome** hoặc **Chromium** (hoặc Playwright-managed Chromium)
-- Tài khoản TikTok đã đăng nhập sẵn trên trình duyệt
+```mermaid
+flowchart LR
+    SEL["resolve_engine()<br/>1. --engine CLI<br/>2. TUI session override<br/>3. DAILY_STREAK_ENGINE<br/>4. config.engine.mode<br/>5. config.runtime.engine<br/>6. default: playwright"]
+    SEL -->|"rust_wss (alias: rust)"| PRE["Preflight & Guards<br/>device_id · session · Photo Guard<br/>VideoHealthManager"]
+    SEL -->|"playwright"| PWS["TikTokSender<br/>Chromium + DOM Observer"]
+    PRE -->|"dry_run = true"| DRY["SKIPPED<br/>0 WS frames sent"]
+    PRE -->|"Valid video card"| WS["Frontier WSS Frame<br/>Service 5 / ImEnvelope 100<br/>Service 609 (aweType:800)"]
+    WS --> ACK{"ACK Match<br/>seq_id · cid · mid"}
+    ACK -->|"Zero-byte error<br/>or pre-send reject"| CNS["CONFIRMED_NOT_SENT"]
+    ACK -->|"Ambiguous transport<br/>or Service 609 err"| UNC["UNCONFIRMED<br/>(Hold · No Auto-Retry)"]
+    ACK -->|"ACK ok"| POLL["Poll IM History (4x)<br/>500ms..2000ms backoff"]
+    POLL -->|"Found in history"| VER["VERIFIED"]
+    POLL -->|"Not seen yet"| AUNC["ACKNOWLEDGED_UNCONFIRMED<br/>(Hold · No Auto-Retry)"]
+```
+
+### So sánh `rust_wss` và `playwright`
+
+| Tiêu chí | `rust_wss` (alias: `rust`) | `playwright` |
+|---|---|---|
+| Binary / Runtime | `daily-streak-engine` (`~3.1–3.5 MB` stripped) | Chromium / Chrome + Playwright |
+| Bộ nhớ Peak RSS | `< 25 MiB` (theo `rust-engine/README.md`) | `~350+ MiB` |
+| Cần trình duyệt / `DISPLAY` | Không | Có (trừ khi chạy headless) |
+| Gửi Native Video Card (`type 8`, `aweType: 800`) | Có (Frontier WSS + Protobuf) | Có (DOM automation) |
+| Quét hộp thư & Resolve UID | Có (Rust IPC `get_by_user_combo` + profile API) | Có (DOM scraper) |
+| Đối soát lịch sử tin nhắn | Có (`get_by_conversation` + combo fallback) | Có (DOM observer) |
+| `VideoHealthManager` tích hợp khi gửi | **Có** | **Chưa tích hợp** (chỉ `rust_adapter.py` + Telegram) |
+| Hỗ trợ văn bản thuần / raw URL fallback | Không | Có (tùy chọn `allow_raw_url_fallback`) |
+| Hỗ trợ `--observer-live-test` & xử lý CAPTCHA | Không | Có |
+| Phù hợp nhất cho | Server Linux, ARM64 / SmartBox 2, chạy 24/7 | Desktop/laptop, debug DOM, CAPTCHA |
+
+### Các tác vụ chạy thuần Rust (`daily-streak-engine`)
+
+Giao tiếp với Python qua **JSON-Lines IPC** trên `stdin`/`stdout` (toàn bộ `tracing` log xuất ra `stderr`), gồm 11 lệnh: `ping`, `shutdown`, `check_session`, `validate_context` (`check_context`), `check_ws`, `resolve_recipients`, `read_streaks`, `get_messages`, `scan_conversations` (`discover_recipients`), `get_conversations_page`, và `send_message` (`send_video_card`).
+
+1. **Xác thực phiên (`account.rs`, `session.rs`):** Đọc cookie định dạng mảng Playwright, `storageState` hoặc key-value map; xác minh qua `GET https://www.tiktok.com/passport/web/account/info/?aid=1988`.
+2. **Khám phá hộp thư & Hydration hồ sơ (`conversation.rs`, `recipient.rs`):** Phân trang `POST https://im-api-sg.tiktok.com/v1/message/get_by_user_combo` (tối đa `250` trang, phát hiện vòng lặp cursor), lọc hội thoại 1-1 `0:1:*` và hydrate theo cụm `50` UID qua `GET https://www.tiktok.com/tiktok/v1/im/user/profile/?aid=1988&user_ids=...`.
+3. **Canonical Conversation ID:** Sắp xếp số học hai UID 64-bit theo mẫu `0:1:<smaller_uid>:<larger_uid>`.
+4. **Gửi Native Video Card qua Frontier WebSocket (`websocket.rs`, `frontier.rs`, `im_envelope.rs`, `message.rs`, `ack.rs`):**
+   - Gateway: `wss://im-ws-sg.tiktok.com/ws/v2` (`Origin: https://www.tiktok.com`, `Sec-WebSocket-Protocol: binary, base64, pbbp2`, kiểm tra `ttwid` 4 phần, không đưa `device_id` vào query string).
+   - Khung ngoài `FrontierFrame`: Service **`5`**, Method **`10004`**, payload Protobuf.
+   - Envelope trong `ImEnvelope`: Service **`100`**, Method **`10004`**, `sdk_version="1.8.5"`, `inbox_type=3`.
+   - Payload `SendMessageRequest` bọc **Service 609** trong Field **`100`** (`message_type=8`, JSON `content` chứa `aweType: 800` & `itemId`, `client_message_id` UUIDv4).
+   - Đối soát ACK theo `seq_id`, outer header `code == "0"`, `ImAckEnvelope.status_code == 0`, khớp chính xác `client_message_id`, `server_message_id > 0`, và `s609.status_code == 0`.
+5. **Đối soát lịch sử sau gửi (`delivery.rs`):** Poll 4 lần (`500ms, 1000ms, 1500ms, 2000ms`) qua `get_by_conversation` (fallback có giới hạn sang `get_by_user_combo`) để xác nhận `VERIFIED`.
+6. **Bảo vệ Dry-Run & Photo Mode:** Ngăn phát khung WS khi `dry_run=true` và từ chối nội dung `/photo/` hoặc `video_item_id` không phải số nguyên.
+
+### Những tác vụ vẫn cần Playwright / Chromium hoặc công cụ bên ngoài
+
+- **Xuất cookie / đăng nhập TikTok ban đầu:** Không engine nào tự động đăng nhập bằng username/password; cookie (`sessionid`/`sessionid_ss` và `ttwid`) phải được xuất từ trình duyệt.
+- **Chế độ gửi `playwright`:** Khi cấu hình `engine.mode = "playwright"` (mặc định legacy nếu bỏ trống trường này).
+- **Xử lý CAPTCHA tương tác** và **`streak send --observer-live-test`** (chỉ chạy với Playwright).
+- **Quét/resolve người nhận qua DOM** khi ở chế độ `playwright`.
+- **Trích xuất `device_id` từ `storageState.json`** (tùy chọn khi `device_context.json`/cookie/config chưa có `device_id`).
+- *Lưu ý riêng cho `refresh-streaks`:* Lệnh `streak recipients refresh-streaks` dùng **Python HTTP (`ApiStreakReader`, không cần trình duyệt)** làm mặc định, hoặc **Android ADB (`adb`)** khi cấu hình thiết bị Android.
+
+### Quy tắc Chọn Engine & Không có Automatic Fallback
+
+- Thứ tự ưu tiên xác định tại `daily_streak/delivery_engine.py:resolve_engine`: `--engine` CLI → TUI session override → `DAILY_STREAK_ENGINE` → `config.engine.mode` → `config.runtime.engine` → mặc định code `playwright` *(trong khi `config.example.json` đặt sẵn `"rust_wss"` cho máy chủ/production)*.
+- **KHÔNG có tự động fallback từ `rust_wss` sang `playwright`:** Chuyển đổi engine luôn mang tính thủ công và tường minh (qua `--engine`, biến môi trường `DAILY_STREAK_ENGINE`, `streak settings --engine <mode>`, hoặc TUI). Nếu chọn `rust_wss` nhưng thiếu binary `daily-streak-engine`, hệ thống báo lỗi rõ ràng thay vì âm thầm mở Chromium.
+
+### Giới hạn hiện tại của Rust Engine
+
+1. Chỉ hỗ trợ **Native Video Card (`message_type=8`, `aweType: 800`)** — từ chối text thuần, raw URL và Photo Mode (`/photo/`).
+2. Yêu cầu đầy đủ `sessionid`/`sessionid_ss`, `ttwid` 4 phần hợp lệ, và `device_id` (`MISSING_SESSION_CONTEXT` nếu thiếu).
+3. Các endpoint TikTok Web IM đang cố định vùng SG (`im-ws-sg.tiktok.com` / `im-api-sg.tiktok.com`).
+4. Không có trình giải CAPTCHA hay quan sát DOM.
+5. `VideoHealthManager` hiện chỉ gắn trong `RustTikTokAdapter` (chưa gắn vào `TikTokSender` của Playwright).
 
 ---
 
-## 4. Cài đặt / Installation
+## 4. Telegram Controller V2
 
-### Bước 1: Clone mã nguồn & tạo Virtual Environment
+Telegram Controller V2 (`streak telegram-controller`) dùng `python-telegram-bot>=21.0` long-polling với `allowed_updates=["message", "callback_query"]`, khóa đơn tiến trình `ControllerLock` (`fcntl.flock` trên `data/telegram-controller.lock`), nhịp tim `data/telegram-heartbeat.json` (mỗi 30s), `ConfirmationManager` (token dùng một lần hết hạn sau `60s`, gắn chặt với `(actor_id, chat_id, target, action)`), và `ThreadSafeCancellationToken` cho `/cancel-run` an toàn tại ranh giới recipient.
 
-Khuyến nghị luôn cài đặt và chạy trong môi trường ảo `.venv`:
+### Mô hình Phân quyền (RBAC)
+
+| Vai trò | Nguồn cấp quyền | Phạm vi |
+|---|---|---|
+| `UNAUTHORIZED` | Ngoài nhóm vận hành / cấu hình lỗi (fail-closed) | Không phản hồi trong group; trong DM chỉ `/whoami`, `/login`, `/help` |
+| `VIEWER` | Thành viên hợp lệ của group hoặc `authorized_users.viewers` | Chỉ đọc trạng thái, lịch sử, video, hold `UNCONFIRMED` |
+| `OPERATOR` | Phiên động qua `/login <mật_khẩu>` trong **DM riêng** (hoặc danh sách tĩnh `operators`) | Chạy/hủy gửi, `/retry`, `/run-details`, `/pause`, `/resume`, `/scheduler-start`, `/logs`, làm mới streak |
+| `OWNER` | Numeric Telegram User ID trong `authorized_users.owners` | Toàn quyền: `/stop`, `/scheduler-stop`, `/backup`, reset video health, quản lý `UNCONFIRMED`, quản lý Owner |
+
+- **Khởi tạo Owner đầu tiên:** Chỉ thực hiện cục bộ qua OS CLI: `streak --config config.json auth init-owner <telegram_user_id>` (từ chối nếu đã có Owner).
+- **Mật khẩu Operator động:** Băm bằng **Argon2id** (`m=19456 KiB, t=3, p=1`), `/login` bị từ chối trong group, phiên mặc định `60m` idle / `12h` tuyệt đối, khóa `15m` sau `5` lần sai. Đổi mật khẩu qua `streak auth set-password` thu hồi ngay mọi phiên Operator đang mở.
+
+### Nhóm Lệnh Chính (xem đầy đủ tại `command_registry.py`)
+
+| Nhóm | Lệnh tiêu biểu | Quyền tối thiểu |
+|---|---|---|
+| Tổng quan | `/start`, `/menu`, `/help`, `/status` (`/dashboard`), `/last`, `/next`, `/health`, `/version` | `VIEWER` (`/help`: public DM) |
+| Gửi & Điều phối | `/run`, `/cancel-run`, `/retry @username`, `/run-details [operation_id]`, `/failed` | `OPERATOR` (`/failed`: `VIEWER`) |
+| Tiến độ & Lịch sử | `/history`, `/recipients`, `/streaks` *(nút làm mới: `OPERATOR`)* | `VIEWER` |
+| Sức khỏe Video | `/videos`, `/video-health` *(reset sức khỏe 2 bước: `OWNER`)* | `VIEWER` |
+| Quản lý `UNCONFIRMED` | `/unconfirmed`, `/unconfirmed stats`, `/unconfirmed <id>` (`VIEWER`); `manage`, `groups`, `all`, `resolve <id>` | `OWNER` cho thao tác xử lý |
+| Hệ thống & Log | `/logs` (`OPERATOR`), `/backup` (`OWNER`, xác nhận 60s) | `OPERATOR` / `OWNER` |
+| Điều khiển Scheduler | `/pause`, `/resume`, `/scheduler-start` (`OPERATOR`); `/stop`, `/scheduler-stop` (`OWNER`) | `OPERATOR` / `OWNER` |
+| Xác thực & Phiên | `/whoami` (ALL), `/login <pass>` (DM only), `/session`, `/logout` (`VIEWER`) | Theo từng lệnh |
+| Quản lý Owner | `/owners`, `/add-owner <id>`, `/remove-owner <id>` (xác nhận 2 bước, bảo vệ Owner cuối) | `OWNER` |
+
+> **Chi tiết đầy đủ & ma trận callback:** Xem [docs/TELEGRAM_COMMANDS.md](docs/TELEGRAM_COMMANDS.md), [docs/PERMISSION_MATRIX.md](docs/PERMISSION_MATRIX.md), [docs/OWNER_BOOTSTRAP.md](docs/OWNER_BOOTSTRAP.md), [docs/OPERATOR_PASSWORD_GUIDE.md](docs/OPERATOR_PASSWORD_GUIDE.md), và [docs/VIDEO_FAILOVER_AND_UNCONFIRMED_MANAGEMENT.md](docs/VIDEO_FAILOVER_AND_UNCONFIRMED_MANAGEMENT.md).
+
+---
+
+## 5. Yêu cầu Hệ thống & Tương thích
+
+| Nền tảng / Thành phần | Yêu cầu | Ghi chú |
+|---|---|---|
+| **Linux `x86_64` & `ARM64`** | Ubuntu/Debian/Armbian, `systemd --user` | **Nền tảng production chính đã kiểm chứng** (kể cả SmartBox 2 RAM hạn chế) |
+| **Python** | `>= 3.10` (đã kiểm chứng trên `3.13`) | Core: `APScheduler>=3.10.4`, `playwright>=1.45.0` |
+| **Rust Toolchain** | Edition `2021`, `cargo` | Chỉ cần khi build `daily-streak-engine`; dùng `rustls` (không cần OpenSSL) |
+| **Cross-compile ARM64** | `aarch64-linux-gnu-gcc` | Dùng khi biên dịch từ host `x86_64` cho `aarch64-unknown-linux-gnu` |
+| **macOS / Windows** | Desktop Playwright mode | **Lưu ý POSIX:** `fcntl.flock` được import trực tiếp trong Telegram Controller V2, `VideoHealthManager` và `UnconfirmedResolutionStore`, nên các thành phần này yêu cầu POSIX (Linux/macOS; người dùng Windows nên chạy qua **WSL**) |
+
+### Optional Extras (`pyproject.toml`)
+
+| Extra | Gói cài đặt | Mục đích |
+|---|---|---|
+| `telegram` | `python-telegram-bot>=21.0`, `argon2-cffi>=23.1.0` | Telegram Controller V2 & Dynamic Operator Auth |
+| `tui` | `textual>=0.58` | Giao diện terminal tương tác `streak tui` |
+| `desktop` | `plyer>=2.1.0` | Thông báo desktop |
+| `windows` | `pywin32>=306` | Hỗ trợ bổ sung trên Windows |
+| `test` | `pytest>=8.0.0`, `pytest-asyncio>=0.23.0`, ... | Chạy bộ kiểm thử tự động |
+
+---
+
+## 6. Cài đặt
+
+### 6.1. Cài đặt Python package trong virtual environment
 
 ```bash
-# Clone repository
-git clone https://github.com/w111user/daily-streak-tool.git
-cd daily-streak-tool
-
-# Khởi tạo virtual environment
 python3 -m venv .venv
-
-# Kích hoạt virtual environment
-source .venv/bin/activate       # Trên Linux/macOS
-# hoặc: .venv\Scripts\activate  # Trên Windows
+.venv/bin/pip install --upgrade pip
+.venv/bin/pip install -e ".[telegram,tui]"
 ```
 
-### Bước 2: Cài đặt package & các tùy chọn bổ sung (Extras)
-
-Tùy theo nhu cầu sử dụng, chọn lệnh cài đặt tương ứng:
+Nếu cài từ release wheel v3.0.0:
 
 ```bash
-# Cài đặt Core CLI + Daemon (cơ bản cho server, nhẹ nhất)
-pip install -e .
-
-# Cài đặt đầy đủ: Core + TUI giao diện dòng lệnh + Telegram notifications
-pip install -e '.[tui,telegram]'
-
-# Cài đặt toàn bộ (bao gồm desktop notifications cho môi trường có màn hình)
-pip install -e '.[tui,telegram,desktop]'
+python3 -m venv .venv
+.venv/bin/pip install --no-cache-dir daily_streak_tool-3.0.0-py3-none-any.whl "python-telegram-bot>=21.0" "argon2-cffi>=23.1.0"
 ```
 
-> **Chi tiết các optional extras trong `pyproject.toml`:**
-> - `tui`: Cài đặt `textual>=0.58` để dùng lệnh `streak tui`.
-> - `telegram`: Cài đặt `python-telegram-bot>=21.0` để gửi thông báo Telegram và chạy Telegram Remote Controller.
-> - `desktop`: Cài đặt `plyer>=2.1.0` để hiển thị popup thông báo trên desktop.
-> - `windows`: Cài đặt `pywin32>=306` (chỉ dành cho hệ điều hành Windows).
->
-> 💡 **Về `requirements.txt` và `pyproject.toml`:** Dự án tuân thủ chuẩn PEP 517/621, sử dụng `pyproject.toml` làm nguồn chân lý duy nhất (single source of truth) cho các dependency và extras. File `requirements.txt` được giữ lại nhằm đảm bảo tương thích ngược với các workflow cài đặt truyền thống (`pip install -r requirements.txt`). Khuyến nghị dùng `pip install -e '.[tui,telegram]'` cho các môi trường phát triển mã nguồn, hoặc `pip install "./daily_streak_tool-2.3.1-py3-none-any.whl[telegram]"` khi triển khai wheel trên server độc lập.
-
-
-### Bước 3: Cài đặt trình duyệt cho Playwright (nếu không dùng Chrome hệ thống)
+Chỉ cài Chromium khi dùng chế độ `playwright`:
 
 ```bash
-playwright install chromium
+.venv/bin/playwright install chromium
 ```
+
+### 6.2. Build Rust Native Engine (`rust_wss`)
+
+Trên máy host (`x86_64` hoặc `ARM64` native):
+
+```bash
+cd rust-engine
+cargo build --release
+```
+
+Cross-compile cho `ARM64` (`aarch64-unknown-linux-gnu`, yêu cầu `aarch64-linux-gnu-gcc`):
+
+```bash
+cd rust-engine
+cargo build --release --target aarch64-unknown-linux-gnu
+```
+
+**Thứ tự tìm binary `daily-streak-engine` (`daily_streak/rust_adapter.py:resolve_rust_engine_binary`):**
+1. Tham số tường minh (`custom_path`)
+2. Biến môi trường `DAILY_STREAK_ENGINE_BIN`
+3. `config.engine.binary_path` *(khóa chuẩn)*
+4. `config.rust.binary_path` *(alias tương thích ngược)*
+5. `<config_dir>/daily-streak-engine` → `~/staging/daily-streak-engine` → `<repo>/rust-engine/target/release/daily-streak-engine` → `<repo>/rust-engine/target/aarch64-unknown-linux-gnu/release/daily-streak-engine` → `<repo>/rust-engine/target/debug/daily-streak-engine` → `~/.local/bin`, `~/bin`, `<sys.prefix>/bin` → `PATH`
+
+*(Nếu đường dẫn ở bước 1–4 được khai báo tường minh nhưng không tồn tại hoặc không có quyền thực thi, hệ thống sẽ báo lỗi ngay lập tức — không âm thầm fallback sang binary khác.)*
+
+### 6.3. Khởi tạo cấu hình, session & kiểm tra sẵn sàng
+
+```bash
+cp config.example.json config.json
+chmod 600 config.json
+mkdir -p session data
+chmod 700 session data
+# Đặt cookie TikTok đã xuất vào session/cookies.json rồi chạy:
+chmod 600 session/cookies.json
+
+# Khám phá/lưu device_id an toàn và kiểm chứng 5 bước (không gửi tin nhắn)
+.venv/bin/streak --config config.json session recover-device
+.venv/bin/streak --config config.json session validate
+
+# Kiểm tra sức khỏe cấu hình ngoại tuyến
+.venv/bin/streak --config config.json doctor --json
+
+# Khởi tạo Owner đầu tiên và (tùy chọn) bật mật khẩu Operator động
+.venv/bin/streak --config config.json auth init-owner <YOUR_TELEGRAM_USER_ID>
+.venv/bin/streak --config config.json auth set-password --enable
+```
+
+Xem thêm tại [docs/INSTALLATION.md](docs/INSTALLATION.md).
 
 ---
 
-## 5. Cấu hình trình duyệt / Browser Setup
+## 7. Cấu hình
 
-Tool tự động tìm kiếm trình duyệt theo thứ tự ưu tiên:
-1. Đường dẫn tùy biến trong cấu hình: `tiktok.browser_executable` (nếu khai báo).
-2. Trình duyệt hệ thống: `/usr/bin/google-chrome`, `/usr/bin/chromium`, `/usr/bin/chromium-browser`, Chrome trên macOS/Windows.
-3. Chromium do Playwright quản lý (`~/.cache/ms-playwright/...`).
+Mẫu chuẩn đầy đủ nằm tại [config.example.json](config.example.json). Các nhóm khóa chính:
 
-Nếu máy chủ Linux dùng đường dẫn Chromium đặc thù, hãy cấu hình đường dẫn tuyệt đối trong `config.json`:
+| Khóa cấu hình | Mô tả | Mặc định (`config.example.json`) |
+|---|---|---|
+| `engine.mode` | Delivery engine: `"rust_wss"` hoặc `"playwright"` (tùy chọn thêm `engine.binary_path`) | `"rust_wss"` |
+| `schedule` | `time` (`"HH:MM"`), `timezone` (IANA TZ), `run_on_start` (bool) | `"00:00"`, `"Asia/Ho_Chi_Minh"`, `false` |
+| `cookie_file` | Đường dẫn tới file cookie TikTok JSON | `"session/cookies.json"` |
+| `tiktok` | Thời gian chờ/delay (`message_delay_seconds`, timeouts, `headless`, `message_format`, `allow_raw_url_fallback`, `recipient_retries`, `low_memory_mode`) | `headless: true`, `[8, 18]` |
+| `runtime` | `run_lock_stale_seconds` (thời gian coi `send.lock` là stale) | `21600` (6 giờ) |
+| `recipients` | Danh sách `{ "name", "username" }` (tùy chọn `uid`, `conversation_id`, `display_name`) | Ví dụ mẫu |
+| `videos` | Danh sách URL video TikTok hợp lệ (tránh `/photo/`) | Ví dụ mẫu |
+| `video_health` | `enabled`, `cooldown_hours`, `quarantine_threshold`, `max_same_recipient_fallbacks`, `preflight_enabled` | `true`, `6.0`, `2`, `1`, `false` |
+| `telegram` | `enabled`, `bot_token`, `chat_id`, `commands_enabled`, `authorized_users.{owners,operators,viewers}`, `operator_auth` | `enabled: false` |
+| `daemon` | `service_backend` (`"systemd"` / `"process"`), `systemd_service`, `systemd_scope` | `"systemd"`, `"daily-streak.service"`, `"user"` |
+| `android` | `device_id`, `adb_path` (chỉ dùng cho tùy chọn đọc streak qua ADB) | `null`, `"adb"` |
+
+### Ví dụ cấu hình tối giản (dữ liệu giả lập an toàn)
 
 ```json
 {
-  "tiktok": {
-    "browser_executable": "/usr/bin/chromium"
-  }
-}
-```
-
-### Chạy giao diện có hiển thị trên Linux Server không có màn hình vật lý
-
-Nếu muốn chạy chế độ có giao diện (`headless: false`) trên máy chủ headless (để tiện giải CAPTCHA hoặc debug), hãy dùng **Xvfb**:
-
-```bash
-sudo apt-get install -y xvfb
-xvfb-run -a streak daemon
-```
-
----
-
-## 6. Export Cookie TikTok an toàn / Secure Cookie Export
-
-Để tool gửi tin nhắn thay bạn mà không cần nhập mật khẩu mỗi lần, bạn cần export cookie từ trình duyệt đã đăng nhập TikTok:
-
-1. Cài đặt tiện ích mở rộng [EditThisCookie](https://chromewebstore.google.com/detail/editthiscookie-v3/ojfebgpkimhlhcblbalbfjblapadhbol) (hoặc Cookie-Editor) trên Chrome.
-2. Truy cập [tiktok.com](https://www.tiktok.com) và đăng nhập tài khoản của bạn.
-3. Nhấp vào biểu tượng extension -> Chọn **Export** (dữ liệu JSON sẽ được copy vào Clipboard).
-4. Tạo file `cookies.json` ở thư mục gốc của project và dán nội dung vào.
-
-> ⚠️ **CẢNH BÁO AN NINH QUAN TRỌNG:**
-> - File `cookies.json` và `config.json` chứa phiên đăng nhập và token Telegram cá nhân.
-> - **TUYỆT ĐỐI KHÔNG** chia sẻ, gửi, hoặc commit các file này lên GitHub hay bất kỳ kho mã nguồn công khai nào.
-> - File `.gitignore` của project đã được cấu hình sẵn để loại trừ `cookies*.json`, `config.json`, và các thư mục auth.
-
----
-
-## 7. Bảng tham số cấu hình / Configuration Reference
-
-Tạo file `config.json` từ mẫu `config.example`:
-
-```bash
-cp config.example config.json
-```
-
-### Bảng chi tiết các trường cấu hình trong `config.json`
-
-| Nhóm / Key | Kiểu / Type | Mặc định / Default | Ý nghĩa & Hướng dẫn / Description |
-| :--- | :--- | :--- | :--- |
-| **`schedule.time`** | `string` | `"09:00"` | Giờ gửi hàng ngày theo định dạng `"HH:MM"` (24 giờ). |
-| **`schedule.timezone`** | `string` | `"Asia/Ho_Chi_Minh"` | Múi giờ IANA chuẩn (ví dụ `"UTC"`, `"Asia/Ho_Chi_Minh"`). |
-| **`schedule.run_on_start`** | `boolean` | `false` | Nếu `true`, daemon sẽ **gửi ngay 1 lượt** khi vừa khởi động. Khuyến nghị để `false` khi mới cấu hình. |
-| **`cookie_file`** | `string` | `"cookies.json"` | Đường dẫn tới file cookie đã export. |
-| **`tiktok.headless`** | `boolean` | `false` | `true`: Chạy ngầm không mở cửa sổ browser. `false`: Hiện cửa sổ browser. |
-| **`tiktok.persistent_context`** | `boolean` | `true` | `true`: Dùng profile Chrome cố định. `false`: Mở context tạm thời, inject cookies và dọn dẹp sạch sẽ sau khi gửi xong (khuyên dùng cho server headless). |
-| **`tiktok.low_memory_mode`** | `boolean` | `false` | `true`: Chặn tải hình ảnh, font, media để tiết kiệm RAM trên VPS/Server yếu. |
-| **`tiktok.low_memory_stabilization_seconds`**| `float` | `4.0` | Thời gian chờ DOM ổn định trước khi probe DM trong chế độ low-memory. |
-| **`tiktok.browser_executable`** | `string` | `null` | Đường dẫn tuyệt đối tới file thực thi Chrome/Chromium (tùy chọn). |
-| **`tiktok.message_delay_seconds`** | `[int, int]` | `[8, 18]` | Khoảng thời gian nghỉ ngẫu nhiên (giây) giữa 2 người nhận liên tiếp để tránh spam detection. |
-| **`tiktok.navigation_timeout_ms`** | `int` | `60000` | Timeout điều hướng trang (milliseconds). |
-| **`tiktok.dm_readiness_timeout_ms`** | `int` | `45000` | Timeout chờ giao diện danh sách tin nhắn TikTok sẵn sàng. |
-| **`tiktok.dm_load_attempts`** | `int` | `2` | Số lần thử tải lại trang `/messages` nếu gặp lỗi timeout. |
-| **`tiktok.probe_timeout_ms`** | `int` | `750` | Timeout của các query kiểm tra CAPTCHA / popup. |
-| **`tiktok.recipient_retries`** | `int` | `1` | Số lần thử lại tối đa cho mỗi người nhận nếu gặp sự cố trước khi gửi tin nhắn. |
-| **`tiktok.message_format`** | `string` | `"native_video_card"` | Định dạng gửi tin nhắn: `"native_video_card"` (thẻ preview video đính kèm trực tiếp qua giao diện Share) hoặc `"raw_url"` (nhập đường dẫn URL thô vào composer). |
-| **`tiktok.allow_raw_url_fallback`** | `boolean` | `false` | Nếu `true`, tự động fallback sang gửi link thô khi luồng chia sẻ thẻ native gặp sự cố trước khi bấm gửi. |
-| **`runtime.run_lock_stale_seconds`** | `int` | `21600` (6h) | Thời gian coi lock file là stale nếu tiến trình cũ bị crash đột ngột. |
-| **`data_dir`** | `string` | Platform default | Thư mục lưu daily state, history, lock và logs (có thể ghi đè qua biến môi trường `DAILY_STREAK_DATA_DIR`). |
-| **`recipients`** | `list[object]` | `[]` | Danh sách người nhận: `[{"name": "Tên bạn bè", "username": "username_tiktok"}]`. |
-| **`videos`** | `list[string]` | `[]` | Danh sách link video TikTok dùng để chia sẻ ngẫu nhiên. |
-| **`telegram.enabled`** | `boolean` | `false` | Bật/tắt thông báo Telegram. |
-| **`telegram.bot_token`** | `string` | `""` | Bot token nhận từ `@BotFather`. |
-| **`telegram.chat_id`** | `string` | `""` | ID chat hoặc ID nhóm nhận thông báo và điều khiển. |
-| **`telegram.commands_enabled`** | `boolean` | `false` | Bật tính năng nhận lệnh điều khiển từ xa qua Telegram Remote Controller. |
-| **`daemon.service_backend`** | `string` | `"process"` | Backend quản lý daemon: `"process"` (tiến trình nền độc lập) hoặc `"systemd"` (dịch vụ systemd). |
-| **`daemon.systemd_service`** | `string` | `"daily-streak-daemon.service"` | Tên systemd unit khi dùng backend systemd. |
-| **`daemon.systemd_scope`** | `string` | `"user"` | Phạm vi systemd: `"user"` (chạy dưới quyền user hiện tại, không cần sudo) hoặc `"system"`. |
-
----
-
-
-## 8. Hướng dẫn bắt đầu nhanh / Quick Start
-
-Thực hiện theo các bước chuẩn sau đây để thiết lập và vận hành an toàn:
-
-### Bước 1: Kiểm tra chẩn đoán hệ thống (`doctor`)
-
-Kiểm tra virtual environment, phiên bản Python, trình duyệt, quyền truy cập thư mục dữ liệu và cú pháp config:
-
-```bash
-./.venv/bin/streak --config config.json doctor
-```
-
-Nếu tất cả mục hiển thị `[PASS]`, môi trường của bạn đã sẵn sàng.
-
-### Bước 2: Kiểm tra trạng thái cấu hình (`status`)
-
-```bash
-./.venv/bin/streak --config config.json status
-```
-
-Lệnh này hiển thị số lượng người nhận, số video, chế độ browser, lịch trình và thời gian dự kiến gửi tiếp theo mà **không bật browser**.
-
-### Bước 3: Quét và Resolve người nhận (Tùy chọn)
-
-Để lấy danh sách cuộc trò chuyện gần nhất từ tài khoản TikTok của bạn:
-
-```bash
-# Quét danh sách DM hiện tại
-./.venv/bin/streak --config config.json recipients scan
-
-# Resolve display name sang username chính xác
-./.venv/bin/streak --config config.json recipients resolve
-```
-
-> *Lưu ý:* Các lệnh trên chỉ in kết quả ra terminal, không tự ý sửa đổi `config.json`. Bạn có thể sao chép kết quả vào trường `recipients` của `config.json` hoặc dùng giao diện TUI để chọn trực quan.
-
-### Bước 4: Mở giao diện TUI tương tác
-
-```bash
-./.venv/bin/streak --config config.json tui
-```
-
-Trong TUI:
-- Nhấn `Space` để chọn/bỏ chọn người nhận bạn muốn gửi.
-- Xem tab **Daemon** để kiểm tra lịch gửi.
-- Nhấn `s` để gửi thử 1 lượt (chế độ bình thường), hoặc xem mục tiếp theo.
-
-### Bước 5: Gửi thử nghiệm an toàn lần đầu
-
-Để kiểm tra gửi tin nhắn đến các người nhận đã chọn:
-
-```bash
-# Chạy gửi bình thường (chỉ gửi những ai chưa gửi hôm nay)
-./.venv/bin/streak --config config.json send
-```
-
-Quan sát log để kiểm tra kết quả xác thực giao hàng (`VERIFIED`).
-
----
-
-## 9. Tra cứu lệnh CLI / CLI Command Reference
-
-Cú pháp tổng quát:
-
-```bash
-streak [--config <path>] [--verbose] <command> [options]
-```
-
-> **Lưu ý về vị trí cờ `--config`:** Cờ `--config` là tùy chọn toàn cục (global flag), cần đặt **trước** tên lệnh con. Ví dụ: `streak --config ./my_config.json status`.
-
-### Danh sách lệnh:
-
-- **`streak doctor [--json]`**:
-  Kiểm tra toàn bộ điều kiện chạy offline: Python, Playwright, Chrome binary, thư mục dữ liệu, cookie file, cấu trúc `config.json`.
-- **`streak status [--json]`**:
-  In tóm tắt trạng thái: số lượng recipients, số video, tiến độ gửi hôm nay, trạng thái daemon, và thời gian chạy tiếp theo.
-- **`streak history [--limit N] [--json]`**:
-  Xem lại lịch sử các lần chạy gần nhất (mặc định 10 lượt gần nhất) kèm số lượng Success, Failed, Unconfirmed, Skipped.
-- **`streak recipients list [--json]`**:
-  Liệt kê danh sách người nhận đang có trong `config.json` (không mở trình duyệt).
-- **`streak recipients scan [--json]`**:
-  Mở browser phiên tạm để quét các cuộc trò chuyện DM có trên tài khoản TikTok.
-- **`streak recipients resolve [--json]`**:
-  Mở browser phiên tạm để tìm username tương ứng với các display name đã cấu hình.
-- **`streak videos list [--json]`**:
-  Liệt kê danh sách URL video đang có trong pool.
-- **`streak send [--force] [--json]`**:
-  - `streak send`: Gửi video cho các người nhận đã chọn. Tự động bỏ qua người đã nhận thành công trong ngày hôm nay.
-  - `streak send --force`: **Gửi cưỡng bức (Force Send)** cho tất cả người nhận, bất kể hôm nay đã gửi thành công hay chưa. *(Dùng cẩn thận để tránh gửi lặp video trong ngày)*.
-- **`streak tui`**:
-  Mở giao diện Textual Terminal Dashboard trực quan.
-- **`streak daemon [--status] [--stop] [--json]`**:
-  - `streak daemon`: Chạy daemon lập lịch ở chế độ foreground.
-  - `streak daemon --status`: Kiểm tra daemon đang chạy hay đã dừng (kèm PID nếu có).
-  - `streak daemon --stop`: Gửi tín hiệu dừng an toàn tới daemon đang chạy ngầm.
-- **`streak telegram-controller`**:
-  Khởi chạy tiến trình Telegram Remote Controller độc lập ở chế độ long-polling để nhận lệnh điều khiển từ xa từ tài khoản Telegram được ủy quyền.
-
----
-
-
-## 10. Giao diện dòng lệnh TUI / Textual TUI Reference
-
-Khởi chạy bằng lệnh:
-
-```bash
-streak --config config.json tui
-```
-
-### Các Tab chức năng:
-1. **Dashboard**: Hiển thị tổng quan cấu hình, múi giờ, số người hoàn thành hôm nay, trạng thái browser, và bảng kết quả chi tiết từng người nhận (kết quả đợt gửi gần nhất).
-2. **Recipients**: Danh sách người nhận kèm checkbox chọn/bỏ chọn trực tiếp. Thao tác chọn được lưu ngay lập tức vào `config.json`.
-3. **Videos**: Danh sách video trong pool.
-4. **History**: Bảng nhật ký lịch sử các lần chạy trước.
-5. **Daemon**: Quản lý daemon ngầm: trạng thái PID, lịch gửi tiếp theo, nút Start / Stop / Refresh daemon, và khung xem 100 dòng log daemon gần nhất.
-
-
-### Phím tắt (Keyboard Shortcuts):
-
-| Phím / Key | Chức năng / Action |
-| :---: | :--- |
-| `s` | **Send**: Bắt đầu gửi với cơ chế daily resume (bỏ qua người đã gửi hôm nay). |
-| `f` | **Force Send**: Bắt đầu gửi cưỡng bức cho toàn bộ người nhận đang chọn. |
-| `c` | **Scan**: Mở browser quét danh sách cuộc trò chuyện TikTok DM. |
-| `r` | **Resolve**: Tìm kiếm username cho các người nhận được chọn. |
-| `Space` | **Toggle**: Chọn / Bỏ chọn người nhận đang trỏ tới. |
-| `a` | **Select All**: Chọn tất cả người nhận trong danh sách. |
-| `d` | **Deselect All**: Bỏ chọn tất cả người nhận. |
-| `u` | **Start Daemon**: Khởi chạy tiến trình daemon chạy ngầm độc lập. |
-| `k` | **Stop Daemon**: Dừng an toàn tiến trình daemon chạy ngầm. |
-| `g` | **Refresh**: Nạp lại cấu hình, lịch sử và trạng thái daemon từ đĩa. |
-| `q` | **Quit**: Thoát TUI (nếu daemon đang chạy ngầm, daemon vẫn tiếp tục hoạt động). |
-
----
-
-## 11. Vận hành Daemon / Daemon Lifecycle & Supervision
-
-Daemon chịu trách nhiệm chạy các đợt gửi tự động theo giờ đã hẹn trong `schedule.time`.
-
-### Hai cách vận hành Daemon:
-
-1. **Chạy Foreground (CLI)**:
-   Phù hợp khi chạy dưới `systemd`, `Docker`, hoặc trong phiên `tmux`/`screen`:
-   ```bash
-   streak --config config.json daemon
-   ```
-   Nhấn `Ctrl+C` (SIGINT) hoặc gửi `SIGTERM` để daemon hoàn thành an toàn và thoát.
-
-2. **Chạy Detached (Khởi động từ TUI)**:
-   Trong TUI tab **Daemon**, nhấn **Start Daemon** (hoặc bấm phím `u`).
-   - Daemon được tách thành tiến trình ngầm độc lập (detached background process).
-   - Khi bạn thoát TUI (`q`), **daemon vẫn tiếp tục chạy bình thường**.
-   - Khi mở lại TUI vào lần sau, tab Daemon sẽ tự động nhận diện lại PID và hiển thị log mới nhất.
-   - Để tắt daemon ngầm, bấm **Stop Daemon** (phím `k`) trong TUI hoặc chạy `streak daemon --stop` từ terminal.
-
-### Cơ chế khóa an toàn (Dual Locks):
-- **`daemon.lock`**: Khóa vòng đời của tiến trình daemon, ghi nhận PID và hostname, ngăn việc khởi chạy trùng lặp nhiều daemon cùng lúc trên một thư mục dữ liệu.
-- **`send.lock`**: Khóa thực thi phiên gửi tin. Khi daemon hoặc người dùng đang gửi tin nhắn, bất kỳ lệnh `send` nào khác phát sinh đồng thời sẽ bị từ chối ngay lập tức để tránh tranh chấp trình duyệt.
-
-### Vấn đề khởi động lại máy chủ (Reboot Persistence):
-> ℹ️ **LƯU Ý:** Tiến trình daemon chạy ngầm bằng `streak daemon --detach` **không thể tự khởi động lại sau khi reboot máy chủ** nếu không có trình quản lý tiến trình của hệ điều hành.
-> Trên Linux (Debian/Ubuntu), khuyến nghị sử dụng **systemd user service** (chạy dưới quyền user thường, không cần quyền root hay `sudo`).
-
-Dự án cung cấp sẵn template `systemd/daily-streak-daemon.service`.
-
-#### 1. Cơ chế đường dẫn thực thi:
-Các file service sử dụng `ExecStart=/usr/bin/env streak ...` kết hợp khai báo `PATH` linh hoạt trong `Environment`:
-- Tự động nhận diện executable `streak` trong virtualenv tập trung (`~/.venvs/streak/bin`), source checkout (`~/Downloads/streak/.venv/bin`), hoặc user bin (`~/.local/bin`, `/usr/local/bin`).
-- Thư mục cấu hình chuẩn: `~/.config/daily-streak-tool/config.json`.
-- Nếu có cấu hình biến môi trường hoặc đường dẫn `PATH` riêng biệt, bạn có thể định nghĩa trong `~/.config/daily-streak-tool/daemon.env` (systemd tự động nạp mà không cần sửa file `.service`).
-
-#### 2. Kích hoạt service:
-```bash
-# 1. Tạo thư mục systemd user nếu chưa có
-mkdir -p ~/.config/systemd/user
-
-# 2. Copy file daemon service vào thư mục user và phân quyền chuẩn
-cp systemd/daily-streak-daemon.service ~/.config/systemd/user/
-chmod 644 ~/.config/systemd/user/daily-streak-daemon.service
-
-# 3. Kích hoạt User Lingering (để service tự chạy khi boot và không bị tắt khi logout SSH)
-loginctl enable-linger $USER
-
-# 4. Nạp lại systemd và kích hoạt service
-systemctl --user daemon-reload
-systemctl --user enable --now daily-streak-daemon.service
-```
-
-> ⚠️ **CHÚ Ý VỀ `schedule.run_on_start`:** Khi daemon khởi động, nếu `config.json` có `"run_on_start": true`, hệ thống sẽ **gửi tin nhắn TikTok ngay lập tức** cho các người nhận chưa hoàn thành trong ngày thay vì đợi đến giờ hẹn. Hãy kiểm tra kỹ giá trị này trước khi bật service.
-> 💡 **Mẹo:** Nếu bạn sử dụng cả tính năng **Telegram Remote Controller** để điều khiển từ xa, hãy xem hướng dẫn thiết lập trọn bộ 2 service tại [Mục 14](#14-điều-khiển-từ-xa-qua-telegram--telegram-remote-controller).
-
-### Vận hành nhiều tài khoản độc lập (Multi-Account Daemon Management):
-
-Từ phiên bản v2.3.0, công cụ hỗ trợ quản lý nhiều tài khoản TikTok gửi độc lập trên cùng một máy chủ:
-- Mỗi tài khoản có file cấu hình `accounts/<tên>/config.json`, file cookie riêng biệt `accounts/<tên>/cookies.json`, và profile Chromium riêng biệt.
-- Dữ liệu runtime (locks `daemon.lock`, `send.lock`, nhật ký ngày `daily-state.json`, lịch sử `history.jsonl`, và bộ nhớ đệm `streaks.json`) hoàn toàn cách ly trong thư mục `<data_dir>/accounts/<tên>/`.
-- Thao tác trên tài khoản A không bao giờ ảnh hưởng, khóa hoặc làm dừng tài khoản B.
-
-#### 1. Quản lý tài khoản qua CLI:
-```bash
-# Xem danh sách các tài khoản hiện có
-streak accounts list
-
-# Tạo tài khoản mới với giờ gửi riêng
-streak accounts create account-1 --schedule-time 08:30 --schedule-timezone Asia/Ho_Chi_Minh
-
-# Kiểm tra trạng thái toàn bộ các tài khoản
-streak accounts status
-
-# Khởi động / dừng daemon của một tài khoản cụ thể
-streak accounts start account-1
-streak accounts stop account-1
-
-# Xem log của một tài khoản
-streak accounts logs account-1
-```
-
-#### 2. Quản lý qua TUI Dashboard:
-Giao diện TUI (`streak tui`) hiển thị bảng điều khiển tài khoản tại tab **Daemon**, cho phép xem trạng thái của tất cả các tài khoản, PID, lịch gửi và chuyển đổi ngữ cảnh tài khoản ngay trong một phiên làm việc.
-
-#### 3. Chạy nhiều Daemon qua Systemd Template:
-Dự án cung cấp template systemd `systemd/daily-streak-daemon@.service`:
-```bash
-# Copy template vào thư mục systemd user
-cp systemd/daily-streak-daemon@.service ~/.config/systemd/user/
-chmod 644 ~/.config/systemd/user/daily-streak-daemon@.service
-
-# Nạp lại systemd
-systemctl --user daemon-reload
-
-# Kích hoạt và khởi động daemon cho từng tài khoản độc lập
-systemctl --user enable --now daily-streak-daemon@account-1.service
-systemctl --user enable --now daily-streak-daemon@account-2.service
-
-# Kiểm tra trạng thái và log của từng tài khoản
-systemctl --user status daily-streak-daemon@account-1.service
-journalctl --user -u daily-streak-daemon@account-1.service -f
-```
-*(Nếu cần cấu hình biến môi trường hoặc đường dẫn `PATH` riêng, bạn có thể tạo file `~/.config/daily-streak-tool/accounts/<tên>/daemon.env`)*.
-
----
-
-## 12. Cơ chế xác thực gửi tin / Delivery Verification
-
-Trong các phiên bản trước đây, việc nhấn phím `Enter` hoặc làm sạch ô soạn tin thường được mặc định là gửi thành công. Trong thực tế mạng chậm hoặc giao diện TikTok bị lag, tin nhắn có thể chưa được gửi đi.
-
-Phiên bản v2 áp dụng **Bounded Outgoing Delivery Verification**:
-Sau khi submit tin nhắn, hệ thống theo dõi danh sách DOM trò chuyện trong một khoảng thời gian giới hạn để tìm bằng chứng rõ ràng:
-1. Quan sát thấy tin nhắn mới được thêm vào danh sách chat.
-2. Kiểm tra phần tử thuộc về **tin nhắn gửi đi của chính bạn** (không phải tin nhắn đối phương vừa gửi tới).
-3. Nội dung bong bóng chat chứa đúng URL video hoặc Video ID trong pool đã chọn.
-
-### Ý nghĩa 4 trạng thái kết quả (`RecipientStatus`):
-
-| Trạng thái | Định nghĩa | Hành vi hệ thống |
-| :--- | :--- | :--- |
-| **`SUCCESS`** | Đã xác thực giao hàng thành công (Verified Sent). | Ghi nhận hoàn thành vào `daily_state.json` và lưu vào lịch sử. Lần chạy sau trong ngày sẽ bỏ qua. |
-| **`FAILED`** | Lỗi xác định trước khi submit (không tìm thấy composer, chat bị khóa, v.v.) sau khi đã hết số lần retry. | Ghi nhận thất bại; **vẫn đủ điều kiện** để thử lại trong lần chạy tiếp theo. |
-| **`UNCONFIRMED`** | Phím Enter đã được bấm, nhưng trong thời gian chờ không tìm thấy bong bóng tin nhắn xuất hiện trong DOM. | **Không tự động resend** ngay trong đợt để tránh nguy cơ gửi lặp 2 lần; đồng thời **không ghi nhận success** vào daily state để bạn nắm được tình trạng. |
-| **`SKIPPED`** | Người nhận đã được ghi nhận `SUCCESS` trước đó trong cùng ngày theo múi giờ chỉ định. | Bỏ qua để tiết kiệm thời gian và tránh làm phiền bạn bè. |
-
----
-
-## 13. Thông báo Telegram & Desktop / Notifications
-
-Khi cài đặt extra `telegram`, bạn có thể nhận thông báo tức thời về tình trạng hoạt động của công cụ:
-
-```bash
-# Khi cài từ mã nguồn:
-pip install -e '.[telegram]'
-
-# Hoặc khi cài đặt từ file wheel (.whl) trên máy chủ:
-pip install "./daily_streak_tool-2.3.1-py3-none-any.whl[telegram]"
-```
-
-### Các sự kiện gửi thông báo:
-1. **Yêu cầu đăng nhập lại**: Khi cookie hết hạn hoặc phiên đăng nhập TikTok bị vô hiệu hóa.
-2. **Cảnh báo CAPTCHA**: Khi phát hiện màn hình giải đố trượt hoặc xoay ảnh (kèm URL trang để bạn can thiệp).
-3. **Tổng kết hoàn thành Batch (Batch-Completion Summary)**:
-   Được tự động gửi ngay sau khi kết thúc:
-   - Một đợt gửi theo lịch trình của Daemon.
-   - Một đợt gửi thủ công qua TUI Send (`s`) hoặc Force Send (`f`).
-
-**Mẫu tin nhắn Telegram:**
-```text
-Daily Streak Tool — batch completed
-Success: 18
-Failed: 0
-Unconfirmed: 0
-Skipped: 0
-```
-
-> **Cách ly lỗi (Fault-Tolerant):** Mọi lỗi liên quan đến mạng Telegram, sai bot token hoặc timeout đều được bắt và ghi log riêng. Lỗi gửi Telegram **tuyệt đối không làm thay đổi kết quả batch TikTok** hay gây crash tiến trình.
-
----
-
-## 14. Điều khiển từ xa qua Telegram / Telegram Remote Controller
-
-Phiên bản v2 bổ sung **Telegram Remote Controller** độc lập (`streak telegram-controller`), cho phép bạn quản lý, theo dõi và kích hoạt các đợt gửi tin nhắn trực tiếp từ ứng dụng Telegram trên điện thoại mà không cần mở terminal SSH.
-
-### Kiến trúc & Nguyên tắc thiết kế:
-- **Tiến trình độc lập (Decoupled Process)**: Controller và TikTok sender daemon là 2 process riêng biệt. Controller vẫn duy trì kết nối long-polling để nhận lệnh kể cả khi daemon đang tắt, tạm dừng hoặc khởi động lại.
-- **Bảo mật tuyệt đối (Zero-Trust Authorization)**: Chỉ chấp nhận tin nhắn và tương tác từ đúng `telegram.chat_id` đã cấu hình. Mọi lệnh, tin nhắn hoặc nút bấm từ tài khoản/nhóm khác đều bị **âm thầm bỏ qua** và ghi cảnh báo bảo mật.
-- **An toàn mặc định (Opt-in Control)**: Tính năng điều khiển từ xa chỉ hoạt động khi bạn đặt `"commands_enabled": true` trong `config.json`. Nếu trường này là `false`, controller sẽ từ chối khởi động để phòng ngừa thao tác ngoài ý muốn.
-- **Không lộ thông tin nhạy cảm (Secret Hygiene)**: Tuyệt đối không log bot token, cookies hoặc thông tin xác thực ra stdout, log files hay Telegram chat.
-
-### Bảng lệnh Telegram:
-
-| Lệnh / Command | Chức năng / Action | Chi tiết & Cơ chế an toàn |
-| :--- | :--- | :--- |
-| **`/help`** | Hướng dẫn sử dụng | Hiển thị danh sách đầy đủ các lệnh khả dụng và mô tả chức năng. |
-| **`/status`** | Kiểm tra trạng thái hệ thống | Hiển thị trạng thái daemon (Running/Stopped/Paused kèm PID), backend (`systemd` hoặc `process`), tiến độ gửi hôm nay (`X/Y`), số video trong pool, lịch chạy tiếp theo, và trạng thái khóa `send.lock`. *(Hoạt động kể cả khi daemon đang tắt)*. |
-| **`/last`** | Xem lượt chạy gần nhất | Đọc dữ liệu từ `history.jsonl`, hiển thị thời điểm hoàn tất, loại đợt gửi, thời gian thực thi (giây), và số lượng chi tiết (`Success`, `Failed`, `Unconfirmed`, `Skipped`). *(Hoạt động kể cả khi daemon đang tắt)*. |
-| **`/next`** | Xem lịch gửi kế tiếp | Tính toán thời gian và đếm ngược (giờ, phút) tới đợt gửi tự động tiếp theo theo múi giờ cấu hình. Hiển thị cảnh báo nếu scheduler đang bị tạm dừng. |
-| **`/start`** | Khởi động daemon | Gọi backend (`systemctl` hoặc `DaemonManager`) để khởi động daemon ngầm. Đảm bảo idempotent: nếu daemon đã chạy sẽ thông báo PID hiện tại thay vì tạo lỗi. |
-| **`/stop`** | Dừng daemon | Dừng an toàn tiến trình daemon scheduler. |
-| **`/pause`** | Tạm dừng gửi tự động | Lưu trạng thái pause bền vững vào `daemon-pause.json`. Tiến trình daemon vẫn chạy bình thường nhưng scheduler sẽ tự động bỏ qua các lượt gửi cho đến khi bạn resume. |
-| **`/resume`** | Tiếp tục gửi tự động | Hủy trạng thái tạm dừng trong `daemon-pause.json`. Nếu daemon đang tắt, bot sẽ nhắc bạn gửi lệnh `/start` để khởi động lại. |
-| **`/run`** | Gửi thủ công ngay lập tức | Kích hoạt đợt gửi tin nhắn TikTok ngay lập tức kèm bàn phím Inline xác nhận an toàn (xem chi tiết bên dưới). |
-
-### Cơ chế chạy thủ công an toàn (`/run`):
-1. **Kiểm tra khóa trước (`Pre-flight Lock Check`)**: Khi bạn gõ `/run`, controller kiểm tra ngay `send.lock`. Nếu đang có một đợt gửi khác hoạt động, yêu cầu sẽ bị từ chối ngay lập tức.
-2. **Bàn phím Inline xác nhận (Interactive Inline Keyboard)**:
-   - Bot gửi tin nhắn kèm 2 nút bấm: `✅ Xác nhận gửi (Confirm)` và `❌ Hủy (Cancel)`.
-   - **Hết hạn sau 60 giây (60s TTL)**: Nếu sau 60 giây không có tương tác, yêu cầu tự động vô hiệu hóa.
-   - **Chỉ dùng một lần (Single-Consumption)**: Nút bấm chỉ nhận phản hồi một lần duy nhất. Bấm lần hai hoặc click lặp sẽ bị từ chối và thông báo đã xử lý.
-3. **Cập nhật kết quả tự động**: Sau khi đợt gửi hoàn thành, bot gửi đúng một tin nhắn tổng kết chi tiết (`Success`, `Failed`, `Unconfirmed`, `Skipped`) và không gửi thông báo trùng lặp.
-
-### Triển khai Systemd Service trên Linux (Debian 12/13, Ubuntu):
-
-Dự án cung cấp sẵn hai file service unit trong thư mục `systemd/`:
-- `systemd/daily-streak-daemon.service` (quản lý lịch trình gửi tự động)
-- `systemd/daily-streak-telegram-controller.service` (bot nhận lệnh điều khiển từ xa)
-
-Cả hai service đều được thiết kế dưới dạng **systemd user service** (chạy dưới quyền user thường, không cần quyền root hay `sudo`).
-
-#### Cơ chế đường dẫn thực thi:
-Các file service sử dụng `ExecStart=/usr/bin/env streak ...` kết hợp `PATH` linh hoạt hỗ trợ sẵn cả Virtualenv tập trung (`~/.venvs/streak/bin`), Source checkout (`~/Downloads/streak/.venv/bin`, `~/.local/bin`), hoặc tùy biến qua file `~/.config/daily-streak-tool/daemon.env` mà không cần chỉnh sửa thủ công file unit.
-
-#### Các bước cài đặt:
-```bash
-# 1. Tạo thư mục systemd user nếu chưa có
-mkdir -p ~/.config/systemd/user
-
-# 2. Copy các file service vào thư mục user và phân quyền chuẩn
-cp systemd/*.service ~/.config/systemd/user/
-chmod 644 ~/.config/systemd/user/daily-streak-*.service
-
-# 3. Kích hoạt tính năng User Lingering (đảm bảo user service tiếp tục chạy khi logout SSH)
-loginctl enable-linger $USER
-
-# 4. Nạp lại systemd daemon và kích hoạt cả 2 services
-systemctl --user daemon-reload
-systemctl --user enable --now daily-streak-daemon.service
-systemctl --user enable --now daily-streak-telegram-controller.service
-
-# 5. Kiểm tra trạng thái hoạt động
-systemctl --user status daily-streak-daemon.service
-systemctl --user status daily-streak-telegram-controller.service
-```
-
-> ⚠️ **LƯU Ý:** Nếu `config.json` có `"run_on_start": true`, `daily-streak-daemon.service` sẽ **gửi tin nhắn TikTok ngay khi vừa start**. Nếu không muốn kích hoạt gửi ngay trong lúc cấu hình, hãy đảm bảo đặt `"run_on_start": false` trước khi bật service.
-
-Khi cấu hình `config.json`:
-```json
-{
-  "daemon": {
-    "service_backend": "systemd",
-    "systemd_service": "daily-streak-daemon.service",
-    "systemd_scope": "user"
-  },
+  "engine": { "mode": "rust_wss" },
+  "schedule": { "time": "00:00", "timezone": "Asia/Ho_Chi_Minh", "run_on_start": false },
+  "cookie_file": "session/cookies.json",
+  "recipients": [{ "name": "Example Friend", "username": "example_tiktok_user" }],
+  "videos": ["https://www.tiktok.com/@example/video/1234567890123456789"],
+  "video_health": { "enabled": true, "cooldown_hours": 6.0, "quarantine_threshold": 2, "max_same_recipient_fallbacks": 1, "preflight_enabled": false },
   "telegram": {
     "enabled": true,
-    "bot_token": "YOUR_BOT_TOKEN",
-    "chat_id": "YOUR_CHAT_ID",
-    "commands_enabled": true
+    "bot_token": "PASTE_BOT_TOKEN_HERE",
+    "chat_id": "-1000000000000",
+    "commands_enabled": true,
+    "authorized_users": { "owners": [], "operators": [], "viewers": [] }
   }
 }
 ```
-Lúc này, lệnh `/start` và `/stop` từ Telegram sẽ gọi trực tiếp `systemctl --user start/stop daily-streak-daemon.service` một cách chuẩn mực và an toàn.
+
+### Biến môi trường được mã Python đọc thực tế
+
+| Biến môi trường | Chức năng |
+|---|---|
+| `DAILY_STREAK_ENGINE` | Ghi đè engine (`rust_wss`, `playwright`, `rust`) |
+| `DAILY_STREAK_ENGINE_BIN` | Chỉ định đường dẫn binary `daily-streak-engine` |
+| `DAILY_STREAK_DATA_DIR` | Ghi đè thư mục lưu trữ runtime (ưu tiên cao nhất) |
+| `TIKTOK_DEVICE_ID` / `DAILY_STREAK_DEVICE_ID` | Nguồn fallback legacy khi khám phá `device_id` ban đầu |
+| `XDG_STATE_HOME` / `LOCALAPPDATA` | Xác định thư mục state mặc định theo hệ điều hành |
+| `DISPLAY` | Kiểm tra hiển thị Linux khi `tiktok.headless = false` |
+
+> **Lưu ý bảo mật quan trọng:** `telegram.bot_token` hiện **chỉ được đọc từ `config.json`** (không đọc từ biến môi trường `TELEGRAM_BOT_TOKEN`). Luôn đặt quyền `chmod 600 config.json` và không bao giờ commit `config.json` lên Git.
 
 ---
 
-## 15. Quản lý trạng thái & Lịch sử / State & History
+## 8. Hướng dẫn Sử dụng
 
-Để đảm bảo an toàn và không làm bẩn thư mục mã nguồn, toàn bộ dữ liệu trạng thái được lưu mặc định tại thư mục chuẩn của hệ điều hành:
+### Các cờ toàn cục (Global Flags)
 
-- **Linux**: `~/.local/state/daily-streak-tool/` (hoặc `$XDG_STATE_HOME/daily-streak-tool/`)
-- **macOS**: `~/Library/Application Support/daily-streak-tool/`
-- **Windows**: `%LOCALAPPDATA%\daily-streak-tool\`
+- `streak --version` — In phiên bản (`daily-streak-tool 3.0.0`).
+- `streak --config <path>` — Chỉ định file cấu hình (mặc định `config.json`).
+- `streak --account <name>` / `-a <name>` — Chạy theo tài khoản riêng biệt (`accounts/<name>/`).
+- `streak --engine {rust_wss,playwright,rust}` — Ghi đè engine cho riêng lần chạy hiện tại.
+- `streak --verbose` — Ghi log debug ra `stderr`.
 
-### Các file lưu trữ:
-- `daily_state.json`: Lưu danh sách các username đã nhận video thành công theo ngày (ví dụ `2026-10-15`). Dữ liệu được ghi theo cơ chế atomic write (ghi file tạm rồi đổi tên) để chống hỏng file khi mất điện đột ngột.
-- `daemon-pause.json`: Lưu trạng thái tạm dừng của scheduler (`/pause` và `/resume`).
-- `history.jsonl`: Lưu nhật ký các đợt chạy dưới dạng JSON Lines (mỗi đợt 1 dòng).
-- `send.lock` & `daemon.lock`: Các file khóa quản lý tiến trình.
-- `daemon.log`: File ghi log của daemon khi chạy detached.
+### Tham chiếu Lệnh `streak` CLI
 
-> **Reset trạng thái:** Nếu muốn xóa dữ liệu đã gửi hôm nay để chạy lại từ đầu mà không cần dùng `--force`, bạn chỉ cần xóa file `daily_state.json` trong thư mục dữ liệu nói trên.
+| Lệnh | Mô tả |
+|---|---|
+| `streak status [--json]` | Xem trạng thái ngày hôm nay, lịch tiếp theo, engine đang dùng và `data_dir`. |
+| `streak doctor [--json] [--check-browser]` | Chẩn đoán toàn diện ngoại tuyến (Python, config, video, cookies, `session_context`, Rust engine, cô lập browser). |
+| `streak send [--dry-run] [--recipient <user\|uid>] [--video <url>] [--force] [--override-unresolved] [--observer-live-test] [--json]` | Gửi batch hoặc kiểm tra dry-run. (`--observer-live-test` chỉ dùng với `playwright`.) |
+| `streak history [--limit N] [--json]` | Xem lịch sử các lượt chạy từ `history.jsonl`. |
+| `streak recipients list [--show-streaks] [--json]` | Liệt kê danh sách người nhận đã cấu hình. |
+| `streak recipients scan [--json]` | Quét hội thoại DM thực tế (Rust IPC ở `rust_wss`, DOM ở `playwright`). |
+| `streak recipients resolve [--json]` | Resolve UID và tự động sửa username đã đổi (neo theo UID). |
+| `streak recipients refresh-streaks [--device <serial>] [--json]` | Đọc mới chuỗi streak (Python HTTP hoặc Android ADB). |
+| `streak videos list [--json]` | Liệt kê danh sách video đã cấu hình. |
+| `streak messages list [--recipient <user\|uid>] [--conversation-id <cid>] [--limit N] [--json]` | Đọc lịch sử tin nhắn DM qua Rust IPC. |
+| `streak messages check [--recipient <user\|uid>] [--all] [--json]` | Đối soát kết quả gửi thực tế với lịch sử DM. |
+| `streak session inspect [--json]` | Kiểm tra cookie, trạng thái đăng nhập, nguồn `device_id` (đã che) và `device_context.json`. |
+| `streak session recover-device [--device-id <ID>] [--json]` | Khám phá và lưu `device_context.json` (`0600`) gắn với account fingerprint. |
+| `streak session validate [--json]` | Xác thực 5 bước từ cookie đến Rust IPC `validate_context` (không gửi tin). |
+| `streak settings [--engine {rust_wss,playwright,rust}] [--show] [--json]` | Xem hoặc lưu cố định `engine.mode` trong `config.json`. |
+| `streak auth init-owner <id> \| list-owners \| set-password [--enable]` | Khởi tạo Owner đầu tiên, xem danh sách Owner, hoặc đặt/xoay vòng mật khẩu Operator Argon2id. |
+| `streak accounts list \| create \| status \| start \| stop \| logs` | Quản lý cấu hình và trạng thái đa tài khoản. |
+| `streak tui` | Mở giao diện Textual TUI tương tác (chọn người nhận, quét inbox, xem trạng thái). |
+| `streak telegram-controller` | Khởi chạy bot Telegram Controller V2 (long-polling). |
+| `streak daemon [--status \| --stop] [--json]` | Chạy hoặc kiểm tra legacy internal daemon scheduler. |
+
+**Mã thoát (Exit Codes):** `0` thành công, `1` có lỗi gửi hoặc `UNCONFIRMED`, `2` lỗi cấu hình/CLI/auth, `3` lỗi runtime/phụ thuộc/doctor fail, `130` bị ngắt (`SIGINT`).
 
 ---
 
-## 16. Phát triển & Kiểm thử / Development & Testing
+## 9. Triển khai Production với systemd & SmartBox
 
-Dự án tuân thủ tiêu chuẩn kiểm thử tự động nghiêm ngặt bằng `unittest` chuẩn của Python. Toàn bộ test suite sử dụng mocks/fakes, **không bao giờ mở kết nối mạng thật hoặc tự động hóa tài khoản TikTok thật trong quá trình test**.
+Kiến trúc khuyến nghị trên Linux (`x86_64` và `ARM64` / SmartBox) sử dụng **user-level systemd** để tách rời scheduler và controller:
 
-Chạy bộ kiểm tra toàn diện:
+- **Controller luôn chạy:** Mẫu có sẵn trong repo tại [systemd/daily-streak-telegram-controller.service](systemd/daily-streak-telegram-controller.service).
+- **Scheduled sender (`oneshot` + `timer`):** Không cần giữ tiến trình Python/Chromium thường trực giữa các ngày. Tạo hai unit sau trong `~/.config/systemd/user/`:
 
-```bash
-# 1. Kiểm tra biên dịch bytecode toàn bộ project
-./.venv/bin/python -m compileall -q .
+**Ví dụ `~/.config/systemd/user/daily-streak.service`:**
+```ini
+[Unit]
+Description=Daily Streak Tool - Scheduled Sender
+After=network-online.target
+Wants=network-online.target
 
-# 2. Chạy toàn bộ 189 automated unit tests
-./.venv/bin/python -m unittest discover -v
-
-
-# 3. Kiểm tra định dạng git diff và khoảng trắng thừa
-git diff --check
+[Service]
+Type=oneshot
+TimeoutStartSec=900
+WorkingDirectory=%h/daily-streak-tool
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/daily-streak-tool/.venv/bin/streak --config %h/daily-streak-tool/config.json send
 ```
 
+**Ví dụ `~/.config/systemd/user/daily-streak.timer`:**
+```ini
+[Unit]
+Description=Daily Streak Tool - Daily Trigger
+
+[Timer]
+OnCalendar=*-*-* 00:00:00
+Persistent=false
+Unit=daily-streak.service
+
+[Install]
+WantedBy=timers.target
+```
+
+Kích hoạt và kiểm tra:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now daily-streak.timer daily-streak-telegram-controller.service
+loginctl enable-linger "$USER"   # Cho phép user services chạy khi không có phiên SSH
+
+systemctl --user status daily-streak.timer daily-streak-telegram-controller.service
+journalctl --user -u daily-streak-telegram-controller.service -n 50
+journalctl --user -u daily-streak.service -n 50
+```
+
+> **Phân biệt với legacy daemon:** Các file [systemd/daily-streak-daemon.service](systemd/daily-streak-daemon.service) và [systemd/daily-streak-daemon@.service](systemd/daily-streak-daemon@.service) chạy `streak daemon` dài hạn (APScheduler nội bộ) cho mô hình legacy/multi-account. Trên production hiện đại, **`daily-streak.timer` là scheduler chính**; `/pause` và `/resume` quản lý `daemon-pause.json` mà không tắt timer, còn `/scheduler-start` / `/scheduler-stop` điều khiển trực tiếp `daily-streak.timer`.
+
+### Theo dõi sức khỏe, Sao lưu & Rollback
+
+- **Health check:** Lệnh `/health` trên Telegram kiểm tra tối đa 10 thành phần (Controller PID, Heartbeat `<60s`, Telegram Polling, Timer, Sender Service, Rust binary, Cookies, Data Dir, `send.lock`, `daemon-pause.json`).
+- **Sao lưu:** Lệnh `/backup` (`OWNER`) tạo bản `backups/backup_[<account>_]<timestamp>.tar.gz` atomic (`0600`) kèm mã băm SHA-256 (mặc định giữ 5 bản gần nhất).
+- **Rollback:** Dừng controller service → khôi phục `ExecStart` về release venv trước → `systemctl --user daemon-reload` → khởi động lại controller. Không cần đụng tới `daily-state.json`, `history.jsonl` hay `AttemptStore`.
+
 ---
 
-## 17. Xử lý sự cố & Bảo mật / Troubleshooting & Security
+## 10. Quản lý Trạng thái & Độ tin cậy
 
-### 1. Lỗi "Cookies expired or invalid"
-- Cookie TikTok thường hết hạn sau 1 - 3 tháng hoặc khi bạn nhấn Đăng xuất trên trình duyệt máy tính.
-- **Cách khắc phục:** Đăng nhập lại TikTok trên Chrome và xuất lại file `cookies.json`.
+Mặc định trên Linux, `<data_dir>` nằm tại `$XDG_STATE_HOME/daily-streak-tool` hoặc `~/.local/state/daily-streak-tool` (có thể ghi đè bằng `DAILY_STREAK_DATA_DIR`; đa tài khoản dùng `<data_dir>/accounts/<name>`).
 
-### 2. Gặp CAPTCHA của TikTok
-- TikTok thỉnh thoảng kích hoạt CAPTCHA xác minh người dùng (nhất là khi đổi IP mới hoặc gửi quá nhanh).
-- Khi phát hiện CAPTCHA, tool sẽ gửi cảnh báo Telegram/Desktop và tạm dừng chờ bạn giải. Hãy mở trình duyệt và hoàn thành giải đố, tool sẽ tự động tiếp tục sau khi CAPTCHA biến mất.
+| Tệp / Thư mục | Vai trò | Cơ chế an toàn |
+|---|---|---|
+| `daily-state.json` | Trạng thái hoàn tất theo từng ngày (`logical_date`) | Ghi atomic + `fsync`, đối chiếu với `history.jsonl` |
+| `history.jsonl` | Nhật ký từng lượt chạy (`operation_id`, `outcome`, `results`) | JSON Lines, ghi atomic |
+| `observer_attempt_*.json` | Bản ghi chi tiết từng lần thử gửi (`AttemptStore`) | **Bất biến** (không bao giờ sửa/xóa bản `UNCONFIRMED` gốc) |
+| `unconfirmed-resolutions.json` | Sidecar lưu quyết định đối soát / `MANUALLY_CLOSED_UNKNOWN` / `RETRY_CONSUMED` | `0600`, `RLock` + `fcntl.flock`, fail-closed |
+| `unconfirmed-audit.jsonl` | Nhật ký append-only cho mọi thao tác cá nhân và bulk | `0600`, append-only |
+| `video-health.json` | Trạng thái `HEALTHY`/`SUSPECT`/`QUARANTINED`/`RECOVERING` theo canonical video ID | `0600`, `RLock` + `fcntl.flock`, lưu 50 sự kiện gần nhất |
+| `send.lock` | Khóa loại trừ giữa các lượt gửi (`RunLock`) | `O_CREAT \| O_EXCL`, token sở hữu, stale recovery |
+| `daemon-pause.json` | Trạng thái tạm dừng bền vững (`PauseStore`) | Kiểm tra trước lượt gửi và ở ranh giới từng người nhận |
+| `telegram-controller.lock` | Khóa đơn tiến trình của Telegram Controller (`ControllerLock`) | `fcntl.flock(LOCK_EX \| LOCK_NB)`, chống PID-reuse |
+| `telegram-heartbeat.json` | Nhịp tim controller (PID, timestamp, uptime) | Cập nhật mỗi 30 giây |
+| `telegram-auth-audit.jsonl` | Nhật ký kiểm toán RBAC, đăng nhập và quản lý Owner | `0600`, tự xoay vòng (`256 KiB` × `5`) |
+| `backups/backup_*.tar.gz` | Bản sao lưu cấu hình, `data/` và `session/` | `0700` dir, `0600` file, SHA-256 |
+| `<cookie_dir>/device_context.json` | `device_id` đã xác thực gắn với SHA-256 account fingerprint | `0600`, ghi atomic + `fsync` |
 
-### 3. Trình duyệt không khởi động được trên Linux Server
-- Hãy đảm bảo đã cài đặt đủ các thư viện phụ thuộc của Chromium:
-  ```bash
-  playwright install-deps chromium
-  ```
-- Hoặc cấu hình chạy với Xvfb nếu chạy chế độ có giao diện.
-
-### 4. Xóa stale lock file khi tiến trình bị tắt cưỡng bức
-- Nếu máy chủ bị sập nguồn đột ngột trong lúc đang gửi tin, file `send.lock` có thể vẫn còn. Tool có cơ chế tự động dọn stale lock sau thời gian cấu hình (`run_lock_stale_seconds`), hoặc bạn có thể xóa file `send.lock` trong thư mục dữ liệu để tiếp tục ngay.
+**Nguyên tắc chống gửi trùng & rollover chu kỳ ngày:**
+- Một người nhận đã `success` trong ngày hoặc có hold `UNCONFIRMED` chưa được giải quyết sẽ tự động bị bỏ qua (trừ khi Owner xác thực đối soát hoặc dùng cờ tường minh `--override-unresolved`).
+- Khi Owner đóng hold bằng `CLOSE WITHOUT RETRY` (`MANUALLY_CLOSED_UNKNOWN`), lịch sử gốc được giữ nguyên, `closed_for_date` chặn gửi trùng **trong cùng ngày**, nhưng khi sang chu kỳ ngày mới, `RunHistoryStore` đối chiếu theo `timestamp` và **cô lập theo UID** để không gây kẹt rollover (deadlock).
 
 ---
 
-## 18. Điều khoản sử dụng / Disclaimer
+## 11. Kiểm thử & Phát triển
 
-> ⚠️ **TUYÊN BỐ MIỄN TRỪ TRÁCH NHIỆM / DISCLAIMER:**
->
-> 1. Dự án này được phát triển phục vụ mục đích **nghiên cứu kỹ thuật, học tập và tự động hóa cá nhân**.
-> 2. Việc tự động hóa tương tác trên nền tảng TikTok có thể vi phạm [Điều khoản Dịch vụ của TikTok (TikTok Terms of Service)](https://www.tiktok.com/legal/page/row/terms-of-service/en).
-> 3. Tác giả và những người đóng góp cho dự án này **không chịu trách nhiệm** về bất kỳ hình thức xử lý tài khoản nào (bao gồm cảnh cáo, giới hạn tính năng direct message, hoặc khóa tài khoản) phát sinh từ việc sử dụng công cụ này.
-> 4. Hãy sử dụng công cụ một cách có trách nhiệm: cấu hình khoảng thời gian delay hợp lý (`message_delay_seconds`), không spam link độc hại, và chỉ gửi video cho bạn bè quen biết.
+### Lệnh kiểm thử chuẩn
+
+```bash
+# 1. Toàn bộ Python test suite (tự động xử lý Playwright driver qua tests/conftest.py)
+.venv/bin/python -m pytest -q
+
+# Đảm bảo không còn tiến trình IPC Rust bị rò rỉ
+pgrep -fa daily-streak-engine | grep -v "pgrep -fa" || echo "Clean"
+
+# 2. Rust unit & integration tests + Clippy nghiêm ngặt
+cd rust-engine
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo build --release
+
+# 3. Kiểm tra CLI và giao tiếp ngoại tuyến (không gửi TikTok)
+cd ..
+.venv/bin/python -m daily_streak --version
+.venv/bin/streak --config config.json session validate
+```
+
+### Kết quả kiểm chứng trên bản chuẩn bị v3.0.0
+
+- **Python test suite:** `872` passed, `1` skipped, `8` subtests passed (`0` failures, `0` tiến trình IPC rò rỉ)
+- **Rust test suite (`rust-engine`):** `146` passed (`0` failures, 15 file integration test)
+- **Clippy:** `0` warnings (`cargo clippy --all-targets -- -D warnings`)
+
+---
+
+## 12. Bảo mật & An toàn Vận hành
+
+- **Quyền tệp chặt chẽ:** `0600` cho `config.json`, `cookies.json`, `device_context.json`, mọi store/audit JSON; `0700` cho `session/`, `data/`, `backups/`.
+- **Không lộ bí mật:** `LogReader` áp dụng `redact_secrets`, `session inspect` che `device_id`, `auth set-password` dùng `getpass` (không lưu vào shell history). Tuyệt đối không commit token, cookie, mật khẩu, hash, UID hay địa chỉ IP nội bộ lên kho mã nguồn.
+- **Xác thực & phân quyền cứng:** Server-side RBAC fail-closed, mật khẩu Argon2id, `/login` chỉ nhận trong private DM, khóa tài khoản tạm thời khi thử sai nhiều lần, token xác nhận dùng một lần (`60s`), `ForceReply` (`CLOSE ALL <N>`) cho thao tác đóng hàng loạt.
+- **Bảo vệ hệ thống:** `SystemdSchedulerAdapter` chỉ cho phép unit nằm trong `ALLOWED_SYSTEMD_UNITS` (`daily-streak.timer`, `daily-streak.service`) với `shell=False` và timeout `5s`.
+- **An toàn giao vận:** Không bao giờ tự động retry trạng thái `UNCONFIRMED`; không hỗ trợ bulk retry.
+
+---
+
+## 13. Hướng dẫn Nâng cấp: v2.6.2 → v3.0.0
+
+### Thay đổi quan trọng về metadata phiên bản
+
+- Ở bản **v2.6.2 RC1**, Git tag là `v2.6.2-rc.1` nhưng metadata đóng gói Python vẫn giữ `2.4.0rc1` và Cargo là `2.4.0-rc.1`.
+- Ở **v3.0.0**, toàn bộ version được hợp nhất thành **`3.0.0`**:
+  - Python wheel: `daily_streak_tool-3.0.0-py3-none-any.whl`
+  - `streak --version`: `daily-streak-tool 3.0.0`
+  - Telegram `/version`: hiển thị động `v3.0.0` từ `daily_streak.__version__`
+  - Rust binary: `daily-streak-engine v3.0.0`
+
+### Tương thích ngược
+
+Cấu hình `config.json`, dữ liệu `daily-state.json`, `history.jsonl`, `observer_attempt_*.json`, `unconfirmed-resolutions.json`, `video-health.json`, `device_context.json`, danh sách Owner và Argon2id password hash từ v2.4–v2.6.2 đều **tương thích ngược** (không cần migrate thủ công).
+
+### Các bước nâng cấp an toàn
+
+1. **Sao lưu đầy đủ trước khi nâng cấp** (`config.json`, `session/`, `data/`, systemd units).
+2. **Cài đặt wheel v3.0.0** vào **cả** sender venv và controller venv (nếu tách riêng hai venv):
+   ```bash
+   venv/bin/pip install --no-cache-dir daily_streak_tool-3.0.0-py3-none-any.whl
+   ```
+   *(Nên kiểm chứng bước chuyển metadata gói từ `2.4.0rc1` → `3.0.0` trên môi trường staging trước khi triển khai production.)*
+3. **Build lại binary `daily-streak-engine`** (nếu muốn đồng bộ version binary `3.0.0`; giao thức IPC không thay đổi phá vỡ).
+4. **Kiểm tra cấu hình & quyền Owner (chỉ đọc):**
+   ```bash
+   venv/bin/streak --config config.json --version
+   venv/bin/streak --config config.json auth list-owners
+   venv/bin/streak --config config.json doctor --json
+   ```
+5. **Khởi động lại chỉ Telegram Controller:**
+   ```bash
+   systemctl --user restart daily-streak-telegram-controller.service
+   ```
+6. **Xác nhận sau khởi động:** kiểm tra `/version`, `/status`, `/health`, `/videos`, và `telegram-heartbeat.json`.
+
+Chi tiết rollback và các tình huống migration xem tại [docs/UPGRADE_AND_MIGRATION.md](docs/UPGRADE_AND_MIGRATION.md).
+
+---
+
+## 14. Trạng thái Dự án & Lộ trình
+
+### Phân biệt kiểm thử tự động & kiểm chứng vận hành thực tế
+
+- **Kiểm thử tự động (Offline Regression):** Xác minh trên source chuẩn bị v3.0.0 bằng toàn bộ Python pytest suite, Rust integration tests và Clippy (`-D warnings`).
+- **Kiểm chứng vận hành thực tế (Mốc lịch sử V2.6.2, `2026-12-24`):** Trên môi trường SmartBox ARM64 production, chu kỳ ngày `2026-12-24` đạt **`19/19` người nhận hoàn tất** (`15` lượt gửi xác minh mới trong lượt chạy thủ công + `4` người nhận đã hoàn tất trước đó trong cùng ngày; `0` lỗi, `0` `UNCONFIRMED`, `0` lần chọn video đang `QUARANTINED`). *Đây là số liệu kiểm chứng vận hành lịch sử, tách biệt hoàn toàn với số lượng unit/integration test tự động.*
+
+### Lộ trình tiếp theo (Roadmap)
+
+- Đưa `VideoHealthManager` vào `TikTokSender` (`playwright`) để đồng bộ đầy đủ với `rust_wss`.
+- Mở rộng đầy đủ giao diện đa tài khoản cho Textual TUI và Telegram Controller.
+- Chuẩn hóa và theo dõi (track) template generic `systemd/daily-streak.service` và `systemd/daily-streak.timer` dùng `%h/...`.
+
+---
+
+## 15. Tài liệu & Tài nguyên
+
+| Tài liệu | Nội dung |
+|---|---|
+| [CHANGELOG.md](CHANGELOG.md) | Lịch sử thay đổi chi tiết qua từng phiên bản |
+| [config.example.json](config.example.json) | Mẫu cấu hình chuẩn an toàn cho bản v3.0.0 |
+| [docs/INSTALLATION.md](docs/INSTALLATION.md) | Hướng dẫn cài đặt chi tiết |
+| [docs/UPGRADE_AND_MIGRATION.md](docs/UPGRADE_AND_MIGRATION.md) | Hướng dẫn nâng cấp, tương thích ngược và rollback |
+| [docs/TELEGRAM_COMMANDS.md](docs/TELEGRAM_COMMANDS.md) | Danh mục đầy đủ lệnh Telegram Controller V2 |
+| [docs/PERMISSION_MATRIX.md](docs/PERMISSION_MATRIX.md) | Ma trận phân quyền RBAC & callback |
+| [docs/OWNER_BOOTSTRAP.md](docs/OWNER_BOOTSTRAP.md) | Khởi tạo Owner đầu tiên & quản lý Multi-Owner |
+| [docs/OPERATOR_PASSWORD_GUIDE.md](docs/OPERATOR_PASSWORD_GUIDE.md) | Thiết lập & xoay vòng mật khẩu Operator Argon2id |
+| [docs/VIDEO_FAILOVER_AND_UNCONFIRMED_MANAGEMENT.md](docs/VIDEO_FAILOVER_AND_UNCONFIRMED_MANAGEMENT.md) | Cơ chế `VideoHealthManager` & quản lý `UNCONFIRMED` |
+| [rust-engine/README.md](rust-engine/README.md) | Kiến trúc nội bộ, build và giao thức IPC của `daily-streak-engine` |
+| [systemd/daily-streak-telegram-controller.service](systemd/daily-streak-telegram-controller.service) | Unit systemd cho Telegram Controller |
+| [systemd/daily-streak-daemon.service](systemd/daily-streak-daemon.service) | Unit systemd legacy internal daemon |
+| [systemd/daily-streak-daemon@.service](systemd/daily-streak-daemon@.service) | Unit template legacy multi-account daemon |
+| [LICENSE](LICENSE) | Giấy phép mã nguồn |

@@ -12,22 +12,26 @@ from daily_streak.notifications import Notifier, format_batch_completion_message
 class NotificationsTests(unittest.TestCase):
     def test_format_batch_completion_message_counts(self) -> None:
         summary = RunSummary(
+            operation_id="run_test1",
             results=[
                 RecipientResult("Alice", RecipientStatus.SUCCESS),
                 RecipientResult("Bob", RecipientStatus.SUCCESS),
                 RecipientResult("Charlie", RecipientStatus.FAILED),
                 RecipientResult("David", RecipientStatus.UNCONFIRMED),
                 RecipientResult("Eve", RecipientStatus.SKIPPED),
-            ]
+            ],
         ).finish()
 
         message = format_batch_completion_message(summary)
         expected = (
-            "Daily Streak Tool \u2014 batch completed\n"
+            "Daily Streak Tool \u2014 batch completed with partial failures\n"
             "Success: 2\n"
             "Failed: 1\n"
             "Unconfirmed: 1\n"
-            "Skipped: 1"
+            "Skipped: 1\n"
+            "Operation ID: run_test1\n"
+            "Skip reasons:\n"
+            "- Unknown: 1"
         )
         self.assertEqual(message, expected)
 
@@ -62,10 +66,11 @@ class NotificationsTests(unittest.TestCase):
             }
         )
         summary = RunSummary(
+            operation_id="run_test2",
             results=[
                 RecipientResult("Alice", RecipientStatus.SUCCESS),
                 RecipientResult("Bob", RecipientStatus.UNCONFIRMED),
-            ]
+            ],
         ).finish()
 
         mock_telegram = MagicMock()
@@ -80,11 +85,12 @@ class NotificationsTests(unittest.TestCase):
         mock_bot.send_message.assert_awaited_once_with(
             chat_id="group_chat_456",
             text=(
-                "Daily Streak Tool \u2014 batch completed\n"
+                "Daily Streak Tool \u2014 batch completed with partial failures\n"
                 "Success: 1\n"
                 "Failed: 0\n"
                 "Unconfirmed: 1\n"
-                "Skipped: 0"
+                "Skipped: 0\n"
+                "Operation ID: run_test2"
             ),
         )
 

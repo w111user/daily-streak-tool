@@ -138,11 +138,14 @@ class DaemonTests(unittest.TestCase):
         mock_bot.send_message.assert_awaited_once_with(
             chat_id="chat_xyz_789",
             text=(
-                "Daily Streak Tool \u2014 batch completed\n"
+                "Daily Streak Tool \u2014 batch completed with partial failures\n"
                 "Success: 3\n"
                 "Failed: 1\n"
                 "Unconfirmed: 1\n"
-                "Skipped: 2"
+                "Skipped: 2\n"
+                f"Operation ID: {summary.operation_id}\n"
+                "Skip reasons:\n"
+                "- Unknown: 2"
             ),
         )
 
@@ -546,9 +549,16 @@ class DaemonTests(unittest.TestCase):
                 self.assertEqual(status["pid"], pid)
                 self.assertTrue(status["is_running"])
 
-                # Verify log captures startup info
-                log_lines = manager.read_logs()
-                self.assertTrue(any("Daemon started" in line for line in log_lines))
+                # Verify log captures startup info with bounded polling
+                deadline = time.monotonic() + 5.0
+                found = False
+                while time.monotonic() < deadline:
+                    log_lines = manager.read_logs()
+                    if any("Daemon started" in line for line in log_lines):
+                        found = True
+                        break
+                    time.sleep(0.1)
+                self.assertTrue(found, f"Expected 'Daemon started' in logs, got: {log_lines}")
             finally:
                 stopped = manager.stop()
                 self.assertTrue(stopped)

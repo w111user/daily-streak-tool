@@ -30,8 +30,12 @@ chrome-debug*/
 # Local runtime data and package artifacts
 daily-streak-data/
 .daily-streak/
+raw_ws_captures/
+*.bin
 build/
 dist/
+target/
+rust-engine/target/
 
 # OS
 .DS_Store
@@ -39,3 +43,27 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Credentials, secrets, and runtime auth state
+*.env
+staging-bot.env
+production-operator-bootstrap.txt
+*bootstrap*.txt
+device_context.json
+session/
+data/
+history.jsonl
+daily-state.json
+observer_attempt_*.json
+latest_observer_attempt.json
+telegram-auth-audit.jsonl*
+telegram-heartbeat.json
+telegram-controller.lock
+send.lock
+pause.json
+.config.json.lock
+backups/
+*.age
+*.gpg
+*.bak
+*.tmp

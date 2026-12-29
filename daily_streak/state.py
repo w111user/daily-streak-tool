@@ -202,6 +202,120 @@ class DailyStateStore:
         )
         atomic_write_json(self.path, state.to_dict())
 
+    def reconcile_with_history(
+        self,
+        state: DailyState,
+        history_store: Any,
+        attempt_store: Any = None,
+        *,
+        strict: bool = True,
+    ) -> DailyState:
+        """Reconstruct missing completions from authoritative RunHistoryStore and AttemptStore.
+
+        In the event that DailyStateStore.record_success() failed (due to I/O error,
+        disk full, or power loss), this ensures verified deliveries are not lost and
+        prevents accidental duplicate sends on process restart.
+
+        Fails closed:
+        - If strict=True and history reading or state persistence fails, raises RuntimeError.
+        - Excludes any recipient with an active unresolved prior submission.
+        - Never marks unconfirmed/acknowledged_unconfirmed attempts as success.
+        """
+        if not state or not state.date:
+            return state
+
+        # 1. Gather all unresolved recipients across history and attempt stores
+        unresolved: set[str] = set()
+        if hasattr(history_store, "get_all_unresolved_recipients"):
+            try:
+                unresolved.update(history_store.get_all_unresolved_recipients(strict=strict).keys())
+            except Exception as exc:
+                if strict:
+                    raise RuntimeError(f"Cannot verify unresolved recipients from history: {exc}") from exc
+                logger.warning("Failed querying unresolved recipients from history: %s", exc)
+
+        if attempt_store is not None and hasattr(attempt_store, "get_unresolved_recipients"):
+            try:
+                unresolved.update(attempt_store.get_unresolved_recipients(strict=strict).keys())
+            except Exception as exc:
+                if strict:
+                    raise RuntimeError(f"Cannot verify unresolved recipients from attempts: {exc}") from exc
+                logger.warning("Failed querying unresolved recipients from attempts: %s", exc)
+
+        # 2. Query verified deliveries from RunHistoryStore
+        verified_recipients: dict[str, dict[str, Any]] = {}
+        if hasattr(history_store, "get_verified_recipients_for_date"):
+            try:
+                hist_verified = history_store.get_verified_recipients_for_date(
+                    state.date,
+                    state.timezone,
+                    strict=strict,
+                )
+                verified_recipients.update(hist_verified)
+            except Exception as exc:
+                if strict:
+                    raise RuntimeError(f"Cannot query verified deliveries from history: {exc}") from exc
+                logger.warning("Failed querying verified deliveries from history: %s", exc)
+
+        # 3. Query verified attempts from AttemptStore
+        if attempt_store is not None and hasattr(attempt_store, "get_verified_attempts_for_date"):
+            try:
+                att_verified = attempt_store.get_verified_attempts_for_date(
+                    state.date,
+                    state.timezone,
+                    strict=strict,
+                )
+                # Merge into verified_recipients (preferring existing or latest timestamp)
+                for u, val in att_verified.items():
+                    if u not in verified_recipients:
+                        verified_recipients[u] = val
+                    else:
+                        if val.get("completed_at", "") > verified_recipients[u].get("completed_at", ""):
+                            verified_recipients[u] = val
+            except Exception as exc:
+                if strict:
+                    raise RuntimeError(f"Cannot query verified attempts from AttemptStore: {exc}") from exc
+                logger.warning("Failed querying verified attempts from AttemptStore: %s", exc)
+
+        # 4. Reconcile into state
+        modified = False
+
+        # Invariant: Unresolved recipients MUST NOT be completed in state
+        for u in list(state.recipients.keys()):
+            if u in unresolved:
+                logger.warning("Reconciliation removing recipient @%s from daily state due to unresolved hold", u)
+                del state.recipients[u]
+                modified = True
+
+        # Add verified recipients missing from daily state
+        for u, info in verified_recipients.items():
+            norm_u = normalize_username(u)
+            if not norm_u or norm_u in unresolved:
+                continue
+            if norm_u not in state.recipients or state.recipients[norm_u].status != "success":
+                state.recipients[norm_u] = DailyRecipientState(
+                    status="success",
+                    video=str(info.get("video") or ""),
+                    completed_at=str(info.get("completed_at") or ""),
+                )
+                modified = True
+                logger.info(
+                    "DailyStateStore: Reconciled missing completion for @%s from durable history (%s)",
+                    norm_u,
+                    info.get("completed_at"),
+                )
+
+        # 5. Persist reconciled state if modified or file does not exist
+        if modified or not self.path.exists():
+            try:
+                atomic_write_json(self.path, state.to_dict())
+            except Exception as exc:
+                raise RuntimeError(
+                    f"DailyStateStore failed to persist reconciled state to {self.path}: {exc}"
+                ) from exc
+
+        return state
+
     def _preserve_corrupt_state(self) -> None:
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         backup_path = self.path.with_name(

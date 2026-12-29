@@ -79,7 +79,11 @@ class TuiControllerTests(unittest.TestCase):
                     "key": "username:khoa_memezlol",
                     "selected": True,
                     "name": "Đức Khoa",
+                    "display_name": "Đức Khoa",
                     "username": "khoa_memezlol",
+                    "uid": "",
+                    "profile_resolved": False,
+                    "profile_status": "Configured",
                     "streak": "Chưa xác định",
                 }
             ],
@@ -199,9 +203,9 @@ class TuiControllerTests(unittest.TestCase):
                 config_saver=lambda value, _: saved.append(deepcopy(dict(value))),
             )
 
-            controller.deselect_all()
+            controller.deselect_all(persist=True)
             controller._merge_recipients([{"name": "Bob", "username": ""}])
-            controller.select_all()
+            controller.select_all(persist=True)
 
         self.assertEqual(saved[0]["recipients"], [])
         self.assertEqual(saved[-1]["future_setting"], {"preserved": True})
@@ -528,8 +532,8 @@ class TuiAppTests(unittest.IsolatedAsyncioTestCase):
             app = create_tui_app(root / "config.json", controller=controller)
 
             async with app.run_test(size=(100, 40)) as pilot:
-                # Keybinding 's' calls action_send
-                await pilot.press("s")
+                # Keybinding 'x' calls action_send
+                await pilot.press("x")
                 await pilot.pause()
                 self.assertIn("Select at least one recipient before sending", pilot.app._run_status)
                 mock_notifier.batch_completion.assert_not_called()
@@ -608,7 +612,8 @@ class TuiTelegramNotificationTests(unittest.TestCase):
                     "Success: 1\n"
                     "Failed: 0\n"
                     "Unconfirmed: 0\n"
-                    "Skipped: 0"
+                    "Skipped: 0\n"
+                    f"Operation ID: {summary.operation_id}"
                 ),
             )
 
@@ -661,11 +666,14 @@ class TuiTelegramNotificationTests(unittest.TestCase):
             mock_bot.send_message.assert_awaited_once_with(
                 chat_id="target_chat_123",
                 text=(
-                    "Daily Streak Tool \u2014 batch completed\n"
+                    "Daily Streak Tool \u2014 batch completed with partial failures\n"
                     "Success: 1\n"
                     "Failed: 1\n"
                     "Unconfirmed: 1\n"
-                    "Skipped: 1"
+                    "Skipped: 1\n"
+                    f"Operation ID: {summary.operation_id}\n"
+                    "Skip reasons:\n"
+                    "- Unknown: 1"
                 ),
             )
 
